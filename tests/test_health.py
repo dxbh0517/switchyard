@@ -36,7 +36,8 @@ def serve(handler) -> tuple[Server, int]:
 def fake_engine():
     """vLLM-like backend. Flip keys on the returned state dict to drive failures."""
     st = {"sleeping": True, "calls": [], "health_status": 200, "wake_fails": 0, "wake_times": [],
-          "health_block": None, "health_delay": 0.0, "unhealthy_when_awake": False}
+          "health_block": None, "health_delay": 0.0, "unhealthy_when_awake": False,
+          "reload_fails": 0, "weights_mapped": False}
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -85,8 +86,15 @@ def fake_engine():
                     st["wake_fails"] -= 1
                     self._send({"error": "wake failed"}, status=500)
                     return
+            if self.path.startswith("/wake_up?tags=weights"):
+                st["weights_mapped"] = True
+            if self.path == "/collective_rpc" and st.get("reload_fails", 0) > 0:
+                st["reload_fails"] -= 1
+                self._send({"error": "CUDA out of memory"}, status=500)
+                return
             if self.path.startswith("/sleep"):
                 st["sleeping"] = True
+                st["weights_mapped"] = False
             elif self.path.startswith("/wake_up?tags=kv_cache") or self.path == "/wake_up":
                 st["sleeping"] = False
             if self.path.startswith("/v1/chat/completions"):
@@ -262,6 +270,19 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(code_b, 200)
         self.assertTrue(body_b["awake_when_served"])
         self.assertEqual(self.arb.state["owner"], "b")
+
+    def test_failed_reload_puts_weights_back_to_sleep(self):
+        """reload_weights OOM after weights were mapped must not leak the weights' VRAM."""
+        self.start({"wake_attempts": 2, "wake_backoff_sec": 0.02})
+        self.wait_health("a", "healthy")
+        self.a_state["reload_fails"] = 10
+        code, body, _ = self.chat(self.la, timeout=10)
+        self.assertEqual(code, 503)
+        self.assertIn("could not wake", body["error"])
+        self.assertFalse(self.a_state["weights_mapped"], "half-woken engine kept its weights")
+        calls = [c for c in self.a_state["calls"] if c.startswith(("/collective_rpc", "/sleep"))]
+        self.assertEqual(calls, ["/collective_rpc", "/sleep?level=2"] * 2)
+        self.assertTrue(self.arb.sleeping["a"])
 
     def test_not_healthy_after_wake_counts_as_failure(self):
         self.start({"wake_attempts": 2, "wake_backoff_sec": 0.02})

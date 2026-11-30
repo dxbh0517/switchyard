@@ -328,7 +328,11 @@ class Arbiter:
             level = self.state["sleep_level"][engine]
             log(C, f"waking {engine} (from level {level})")
             t, vram_b, ram_b = time.time(), self.vram_used_mb(), analytics.ram_used_mb()
-            self.ctl[engine].wake(level)
+            try:
+                self.ctl[engine].wake(level)
+            except Exception as e:
+                self._undo_partial_wake(engine, level, e)
+                raise
             took = time.time() - t
             self.stats[engine].inc("wakes")
             self.stats[engine].set("last_wake_sec", round(took, 1))
@@ -341,6 +345,25 @@ class Arbiter:
             raise RuntimeError(f"{engine} not healthy after wake: {err or status}")
         with self.cond:
             self._record_health(self.health[engine], engine, "healthy", None)
+
+    def _undo_partial_wake(self, engine: str, level: int, err: Exception) -> None:
+        """Put an engine whose wake failed part-way back to sleep.
+
+        A level-2 wake maps the weights first, then reloads them, then maps the KV
+        cache. If a later step fails (e.g. reload_weights OOMs), vLLM still reports
+        is_sleeping=true but holds the full weight allocation, and nothing would ever
+        free it: sleep() skips engines already marked asleep. vLLM's /sleep only
+        releases allocations that are still mapped, so calling it here is safe.
+        """
+        log(C, f"wake {engine} failed part-way ({err}); putting it back to sleep", "warn")
+        t, vram_b, ram_b = time.time(), self.vram_used_mb(), analytics.ram_used_mb()
+        try:
+            self.ctl[engine].sleep(level)
+        except Exception as e:
+            log(C, f"could not put {engine} back to sleep after a failed wake: {e}", "error")
+            return
+        self._emit("sleep", engine, t0=t, vram_before=vram_b, ram_before=ram_b,
+                   details={"level": level, "reason": "failed wake"})
 
     def sleep(self, engine: str, reason: str) -> None:
         if self.sleeping[engine] is False:
