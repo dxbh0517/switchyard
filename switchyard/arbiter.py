@@ -149,6 +149,7 @@ class Arbiter:
         self.health = {e: _blank_health() for e in names}
         self.comfy_health = _blank_health()
         self.waking: set[str] = set()                       # skip failed probes during a wake
+        self.stuck: dict[str, str] = {}                     # engine -> why it holds VRAM it can't free
         self.measured_mb: dict = {}                         # engine -> MiB observed after a wake
         self.probe = GpuProbe(settings)
         self.gpu: dict = {"free_mb": None, "used_mb": None, "total_mb": None,
@@ -283,7 +284,20 @@ class Arbiter:
 
     def probe_engine_health(self, engine: str) -> tuple[str, str | None]:
         """GET /health. Callers must not hold `self.cond`."""
+        if engine in self.stuck and not self._retry_stuck(engine):
+            return "unhealthy", self.stuck[engine]
         return self.ctl[engine].probe_health(self.s.get("health_timeout_sec"))
+
+    def _retry_stuck(self, engine: str) -> bool:
+        """Try to sleep a stuck engine again; True once it worked (e.g. after a restart)."""
+        try:
+            self.ctl[engine].sleep(self.state["sleep_level"][engine])
+        except Exception:
+            return False
+        self.stuck.pop(engine, None)
+        self.sleeping[engine] = True
+        log(C, f"{engine} is asleep again; its VRAM is free")
+        return True
 
     def probe_comfy_health(self) -> tuple[str, str | None]:
         """GET ComfyUI /system_stats. Callers must not hold `self.cond`."""
@@ -324,6 +338,8 @@ class Arbiter:
 
     # ------------------------------------------------------------ engine power (no cond held)
     def wake(self, engine: str) -> None:
+        if engine in self.stuck and not self._retry_stuck(engine):
+            raise RuntimeError(self.stuck[engine])
         if self.sleeping[engine]:
             level = self.state["sleep_level"][engine]
             log(C, f"waking {engine} (from level {level})")
@@ -360,7 +376,13 @@ class Arbiter:
         try:
             self.ctl[engine].sleep(level)
         except Exception as e:
-            log(C, f"could not put {engine} back to sleep after a failed wake: {e}", "error")
+            # vLLM's in-place reload_weights leaves layers on the meta device when it
+            # fails, after which /sleep fails too: only restarting the engine frees it.
+            self.stuck[engine] = (f"{engine} is holding VRAM after a failed wake and cannot be "
+                                  f"put back to sleep ({e}); restart the engine to free it")
+            log(C, self.stuck[engine], "error")
+            self._emit("error", engine, t0=t, vram_before=vram_b, ram_before=ram_b,
+                       details={"op": "undo_wake", "level": level, "error": str(e)})
             return
         self._emit("sleep", engine, t0=t, vram_before=vram_b, ram_before=ram_b,
                    details={"level": level, "reason": "failed wake"})
@@ -828,7 +850,8 @@ class Arbiter:
             engines[e] = {
                 "listen": cfg["listen"], "backend": cfg["backend"], "free_mb": self.free_mb(e),
                 "text_only": self.text_only(e), "enabled": enabled, "boot": boot,
-                "state": "loading" if loading else {True: "asleep", False: "awake", None: "down"}[s],
+                "state": ("stuck" if e in self.stuck else "loading" if loading
+                          else {True: "asleep", False: "awake", None: "down"}[s]),
                 "inflight": st["inflight"][e],
                 "idle_sec": round(now - st["last_infer"][e]),
                 "vram_mb": cost, "vram_source": src,
