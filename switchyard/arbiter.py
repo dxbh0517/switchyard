@@ -141,6 +141,8 @@ class Arbiter:
             "last_infer": {e: now for e in names},
             "sleep_level": {e: settings.get("sleep_level") for e in names},
             "loading_until": {e: 0.0 for e in names},
+            "load_gen": {e: 0 for e in names},              # bumped by each loading claim
+            "comfy_waiting": 0,                             # prompts blocked inside comfy_acquire
             "switching": None,                              # engine name | "comfy" | None
             "evicting": set(),                              # engines being slept
             "training": None,                               # trainer lease, see training_begin
@@ -428,7 +430,24 @@ class Arbiter:
                 log(C, f"sleep {e} failed: {ex}", "error")
 
     def _apply_wake(self, engine: str, victims: list[str], reason: str, unload_comfy: bool) -> None:
+        st = self.state
         while self.comfy_running():
+            if st["comfy_waiting"]:
+                # ComfyUI's running prompt is blocked in comfy_acquire on this switch,
+                # and its worker can't /free models until that prompt runs. Waiting here
+                # deadlocks both; waking anyway OOMs on ComfyUI's resident models. So
+                # yield: hand the reservation back, let the prompt run and release,
+                # then take the reservation again and re-check.
+                with self.cond:
+                    saved = (st["switching"], set(st["evicting"]))
+                    st["switching"], st["evicting"] = None, set()
+                    self.cond.notify_all()
+                    log(C, f"{engine} wake yields to a waiting ComfyUI prompt")
+                    while st["comfy_active"] or st["switching"] or st["training"]:
+                        self.cond.wait(timeout=2)
+                    st["switching"], st["evicting"] = saved
+                    self.cond.notify_all()
+                continue
             time.sleep(0.5)
         self._sleep_list(victims, reason)
         target = self.wake_target_mb(engine)
@@ -599,8 +618,12 @@ class Arbiter:
             while st["training"]:
                 self.cond.wait(timeout=5)
             st["comfy_active"] += 1
-            while self.any_inflight() or self.loading_engines() or st["switching"]:
-                self.cond.wait(timeout=5)
+            st["comfy_waiting"] += 1
+            try:
+                while self.any_inflight() or self.loading_engines() or st["switching"]:
+                    self.cond.wait(timeout=5)
+            finally:
+                st["comfy_waiting"] -= 1
             if st["owner"] == "comfy":
                 return
             victims = [e for e in self.engines if self.sleeping[e] is False]
@@ -635,6 +658,9 @@ class Arbiter:
                            and not st["training"]):
                     self.cond.wait(timeout=5)
             st["loading_until"][engine] = time.time() + self.s.get("loading_max_sec")
+            # Tell startup_watcher this engine is (re)starting, so it ends the claim as
+            # soon as the new backend is healthy instead of waiting out loading_max_sec.
+            st["load_gen"][engine] += 1
             st["owner"] = None
             log(C, f"{engine} is loading")
             victims = [e for e in self.engines if e != engine and self.sleeping[e] is False]
@@ -964,19 +990,43 @@ class Arbiter:
                 with self.cond:
                     self._end_switch(engine)
 
+    def _backend_up(self, engine: str) -> bool:
+        """Backend answers /is_sleeping and reports healthy. Callers must not hold `self.cond`."""
+        if self.is_sleeping(engine) is None:
+            return False
+        return self.probe_engine_health(engine)[0] == "healthy"
+
     def startup_watcher(self, engine: str) -> None:
-        """Once an engine is up, park it (or boot-load it); repeat after restarts."""
+        """Once an engine is up, park it (or boot-load it); repeat after restarts.
+
+        A loading claim (`engine_loading`) means the engine is restarting, so the watcher
+        goes straight back to waiting for it and ends the claim on the first healthy
+        probe. A fast restart (vLLM back within the miss window) would otherwise go
+        unnoticed and hold the claim for the full `loading_max_sec`.
+        """
         while True:
-            while self.is_sleeping(engine) is None:
+            while not self._backend_up(engine):
                 time.sleep(5)
-            log(C, f"{engine} backend ready")
+            with self.cond:
+                gen = self.state["load_gen"][engine]
+                claimed = time.time() < self.state["loading_until"][engine]
+            log(C, f"{engine} backend ready" + (" (loading claim ended early)" if claimed else ""))
             self.on_backend_ready(engine)
             # /is_sleeping can time out during a level-2 wake, so require several misses.
-            misses = 0
+            misses, tick, restarted = 0, 0, False
             while misses < 4:
-                time.sleep(15)
-                misses = misses + 1 if self.is_sleeping(engine) is None else 0
-            log(C, f"{engine} backend went away; waiting for it to come back", "warn")
+                time.sleep(5)
+                with self.cond:
+                    restarted = self.state["load_gen"][engine] != gen
+                if restarted:
+                    break
+                tick += 1
+                if tick % 3 == 0:
+                    misses = misses + 1 if self.is_sleeping(engine) is None else 0
+            if restarted:
+                log(C, f"{engine} is restarting (loading claim); waiting for it to be healthy")
+            else:
+                log(C, f"{engine} backend went away; waiting for it to come back", "warn")
             with self.cond:
                 if self.state["owner"] == engine:
                     self.state["owner"] = None

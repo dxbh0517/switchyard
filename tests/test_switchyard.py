@@ -130,7 +130,7 @@ def fake_engine():
 
 
 def fake_comfy():
-    st = {"freed": 0}
+    st = {"freed": 0, "queue_running": []}
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -150,7 +150,7 @@ def fake_comfy():
                 self._send({"devices": [{"type": "cuda", "name": "cuda:0 Fake GPU : x",
                                          "vram_free": 30 * 2**30, "vram_total": 32 * 2**30}]})
             else:
-                self._send({"queue_running": [], "queue_pending": []})
+                self._send({"queue_running": st["queue_running"], "queue_pending": []})
 
         def do_POST(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -373,6 +373,24 @@ class ArbiterTests(unittest.TestCase):
         self.arb.on_backend_ready("a")
         self.assertTrue(self.a_state["sleeping"])
         self.assertIsNone(self.arb.state["owner"])
+
+    def test_restart_ends_loading_claim_when_healthy(self):
+        # A fast engine restart (back before the watcher counts 4 misses) used to hold
+        # the loading claim for the full loading_max_sec, blocking every request.
+        up = {"v": True}
+        self.arb._backend_up = lambda e: up["v"]
+        self.arb.is_sleeping = lambda e: (True if up["v"] else None)
+        threading.Thread(target=self.arb.startup_watcher, args=("a",), daemon=True).start()
+        time.sleep(0.2)
+        up["v"] = False
+        with self.arb.cond:  # what engine_loading does on a restart
+            self.arb.state["loading_until"]["a"] = time.time() + 900
+            self.arb.state["load_gen"]["a"] += 1
+        self.assertIn("a", self.arb.loading_engines())
+        time.sleep(1)
+        up["v"] = True
+        self.assertTrue(wait_until(lambda: not self.arb.loading_engines(), timeout=20),
+                        "claim should end once the restarted engine is healthy")
 
     def test_disabled_live_refuses_wake(self):
         engines = json.loads(json.dumps(self.arb.s.get("engines")))
@@ -713,6 +731,46 @@ class ArbiterSharedTests(unittest.TestCase):
         self.assertEqual(self.arb.state["owner"], "comfy")
         self.assertTrue(self.b_state["sleeping"])
         post(f"http://127.0.0.1:{self.la}/gpu/release")
+
+    def test_wake_does_not_deadlock_with_prompt_waiting_in_acquire(self):
+        # ComfyUI picks up its next prompt (queue shows it running) while an engine
+        # switch is in progress; the prompt's hook blocks in acquire on `switching`.
+        # The wake used to wait for ComfyUI's queue to drain -> both waited forever.
+        self.arb.s.update({"engines": [
+            {**self.arb.s.engine("a"), "vram_mb": 4000},
+            {**self.arb.s.engine("b"), "vram_mb": 4000},
+        ]})
+        self.chat(self.la)
+        orig_running = self.arb.comfy_running
+        gate = threading.Event()
+
+        def gated_running():
+            # Hold b's wake at its ComfyUI check until the prompt is queued and blocked
+            # in acquire, so the wake sees both a running queue and a waiting prompt.
+            if self.arb.state["switching"] == "b":
+                gate.wait(5)
+            return orig_running()
+        self.arb.comfy_running = gated_running
+        tb = threading.Thread(target=lambda: self.chat(self.lb))
+        tb.start()
+        self.assertTrue(wait_until(lambda: self.arb.state["switching"] == "b"))
+        self.c_state["queue_running"] = [[0, "prompt-3"]]
+        tc = threading.Thread(target=lambda: post(f"http://127.0.0.1:{self.la}/gpu/acquire"))
+        tc.start()
+        self.assertTrue(wait_until(lambda: self.arb.state["comfy_waiting"] == 1))
+        gate.set()
+        # The wake yields: the waiting prompt gets the GPU first (no deadlock) ...
+        tc.join(15)
+        self.assertFalse(tc.is_alive(), "the waiting ComfyUI prompt must get the GPU")
+        self.assertEqual(self.arb.state["owner"], "comfy")
+        self.assertTrue(tb.is_alive(), "b must not wake while ComfyUI holds the GPU")
+        # ... and once the prompt finishes and releases, b's request is served.
+        self.c_state["queue_running"] = []
+        post(f"http://127.0.0.1:{self.la}/gpu/release")
+        tb.join(15)
+        self.assertFalse(tb.is_alive(), "engine b's request must be served after the prompt")
+        self.assertEqual(self.arb.state["owner"], "b")
+        self.arb.comfy_running = orig_running
 
     def test_fast_path_does_not_probe_is_sleeping(self):
         self.chat(self.la)
