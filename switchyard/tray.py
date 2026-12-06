@@ -49,7 +49,7 @@ def config_path() -> Path:
 
 def load_config(path: Path | None = None) -> dict:
     path = path or config_path()
-    defaults = {"url": None, "check_updates": False, "check_interval_hours": 24}
+    defaults = {"url": None, "check_updates": False, "check_interval_hours": 24, "update_command": ""}
     try:
         data = json.loads(path.read_text())
         if isinstance(data, dict):
@@ -84,7 +84,6 @@ def confirm(message: str, title: str = "Switchyard", default: bool = True) -> bo
     """Ask with a tkinter dialog. Without one, return `default`.
 
     Clear all passes default=True (the "Clear all…" click is the confirmation).
-    Installing an update passes default=False: no dialog means no install.
     """
     try:
         import tkinter as tk
@@ -134,6 +133,7 @@ class View:
     shared_on: bool = False
     update_label: str | None = None
     check_updates: bool = False
+    updating: bool = False
 
     @property
     def vram_text(self) -> str:
@@ -218,7 +218,7 @@ def menu_model(view: View) -> list[Item]:
     items += [
         Item("—"),
         Item("Open dashboard", "open", default=True),
-        Item(view.update_label or "Check for updates", "update"),
+        Item(view.update_label or "Check for updates", "update", enabled=not view.updating),
         Item("Check periodically", "toggle_updates", checked=view.check_updates),
         Item("Quit", "quit"),
     ]
@@ -267,9 +267,12 @@ def _require_extra() -> None:
         )
 
 
+SERVER_WAIT_SEC = 900  # how long to wait for a rebuilt server to come back on the new version
+
+
 class TrayApp:
     def __init__(self, client: Client, cfg: dict, *, check_fn=None, ram_fn=ram_usage,
-                 confirm_fn=confirm, open_fn=webbrowser.open, apply_fn=None):
+                 confirm_fn=confirm, open_fn=webbrowser.open, apply_fn=None, sleep_fn=time.sleep):
         self.client = client
         self.cfg = cfg
         self.check_fn = check_fn
@@ -277,6 +280,9 @@ class TrayApp:
         self.confirm_fn = confirm_fn
         self.open_fn = open_fn
         self.apply_fn = apply_fn
+        self.sleep_fn = sleep_fn
+        self.updating = False
+        self.restart_requested = False
         self.icon = None
         self._lock = threading.Lock()
         self._last_update_check = 0.0
@@ -305,21 +311,40 @@ class TrayApp:
         interval = float(self.cfg.get("check_interval_hours") or 24) * 3600
         if self.cfg.get("check_updates") and self.check_fn and (now - self._last_update_check) >= interval:
             self._poll_update()
-        return view_from(
+        view = view_from(
             status, settings, ram, self.client.base, error=error,
             check_updates=bool(self.cfg.get("check_updates")),
             update_label=self._update_label,
         )
+        view.updating = self.updating
+        return view
+
+    def running_version(self) -> str:
+        """The oldest of the server's version and the tray's installed version: an update is
+        due if either is behind."""
+        from .update import installed_version, parse_version
+        versions = [installed_version()]
+        if isinstance(self.status, dict) and self.status.get("version"):
+            versions.append(str(self.status["version"]))
+        return min(versions, key=parse_version)
+
+    def _check(self):
+        try:
+            return self.check_fn(self.running_version())
+        except TypeError:  # a check_fn without the current-version argument
+            return self.check_fn()
 
     def _poll_update(self) -> None:
         self._last_update_check = time.time()
+        if self.updating:
+            return
         try:
-            info = self.check_fn()
+            info = self._check()
         except Exception:
             return
         self._pending_info = info
         if getattr(info, "available", False):
-            self._update_label = f"Update to {info.latest}…"
+            self._update_label = f"Update to {info.latest}"
         else:
             self._update_label = None
 
@@ -365,7 +390,8 @@ class TrayApp:
             self._bg(self.refresh)
             return
         if action == "update":
-            self._bg(self._do_update)
+            if not self.updating:
+                self._bg(self._do_update)
             return
         if action == "clear":
             if not self.confirm_fn("Sleep every engine and unload ComfyUI from VRAM?"):
@@ -383,33 +409,88 @@ class TrayApp:
         self._call(lambda: self.client.clear_all(self.status))
 
     def _do_update(self) -> None:
-        if not self.check_fn:
+        """One click: check, install, wait for the server, restart the tray. No dialogs."""
+        if not self.check_fn or self.updating:
             return
+        self.updating = True
         try:
-            info = self.check_fn()
-        except Exception as e:
-            self._update_label = f"Update check failed: {e}"
+            self._set_label("Checking for updates…")
+            try:
+                info = self._check()
+            except Exception as e:
+                self._set_label(f"Update check failed: {str(e)[:80]}")
+                return
+            self._pending_info = info
+            if getattr(info, "kind", "ok") == "error":
+                self._set_label(f"Update check failed: {(info.message or '')[:80]}")
+                return
+            if not info.available:
+                self._set_label(f"Up to date ({info.current})")
+                return
+            before = (self.status or {}).get("version") if isinstance(self.status, dict) else None
+            self._set_label(f"Updating to {info.latest}…")
+            command = (self.cfg.get("update_command") or "").strip() or None
+            if self.apply_fn:
+                ok, msg = self.apply_fn(info, command=command)
+            else:
+                from .update import install
+                ok, msg = install(info, command=command)
+            if not ok:
+                self._set_label(f"Update failed: {msg[:100]}")
+                self._notify(f"Update to {info.latest} failed: {msg}")
+                return
+            server = self._wait_for_server(info.latest, before)
+            from .update import parse_version
+            behind = server and parse_version(server) < parse_version(info.latest)
+            done = f"Updated to {info.latest}" + (f"; the server still runs {server}, restart it to finish"
+                                                   if behind else "")
+            self._set_label(done)
+            self._notify(done)
+            self.restart()
+        finally:
+            self.updating = False
             self.refresh()
-            return
-        self._pending_info = info
-        if not info.available:
-            self._update_label = info.message or "Up to date"
-            self.refresh()
-            return
-        notes = info.notes or "(no notes)"
-        prompt = f"Update Switchyard {info.current} → {info.latest}?\n\n{notes[:800]}"
-        if info.install != "pip":
-            prompt = info.lines() + "\n\nOpen the releases page?"
-            if self.confirm_fn(prompt, default=False):
-                self.open_fn(info.url)
-            return
-        if not self.confirm_fn(prompt, default=False):
-            return
-        if self.apply_fn:
-            self.apply_fn(info, confirm=True)
-        else:
-            from .update import apply
-            apply(info, confirm=True)
+
+    def _wait_for_server(self, latest: str, before: str | None) -> str | None:
+        """If the server was behind, wait until it answers with the new version (an update
+        command that rebuilds a container takes a few minutes). Returns its version."""
+        from .update import parse_version
+        if not before or parse_version(before) >= parse_version(latest):
+            return before
+        if not (self.cfg.get("update_command") or "").strip():
+            return before  # only an update command can restart the server
+        deadline = time.time() + SERVER_WAIT_SEC
+        version = before
+        while time.time() < deadline:
+            try:
+                version = (self.client.status() or {}).get("version") or version
+            except ApiError:
+                pass  # restarting
+            if parse_version(version) >= parse_version(latest):
+                return version
+            self._set_label(f"Waiting for the server to restart on {latest}…")
+            self.sleep_fn(5)
+        return version
+
+    def restart(self) -> None:
+        """Re-launch the tray so it runs the code that was just installed."""
+        self.restart_requested = True
+        if self.icon is not None:
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+
+    def _set_label(self, text: str) -> None:
+        self._update_label = text
+        self.refresh()
+
+    def _notify(self, text: str) -> None:
+        try:
+            if self.icon is not None:
+                self.icon.notify(text, "Switchyard")
+        except Exception:
+            pass
 
     def _call(self, fn) -> None:
         try:
@@ -455,7 +536,7 @@ def run(url: str | None = None, check_updates: bool | None = None, *, client: Cl
     if check_updates is True:
         cfg["check_updates"] = True
     base = url or cfg.get("url") or default_url()
-    app = TrayApp(client or Client(base), cfg, check_fn=lambda: _check())
+    app = TrayApp(client or Client(base), cfg, check_fn=_check)
     app.view = app.collect()
     Icon = icon_cls or pystray.Icon
     icon = Icon("switchyard", make_icon(app.view.vram_frac, app.view.online),
@@ -472,11 +553,19 @@ def run(url: str | None = None, check_updates: bool | None = None, *, client: Cl
         threading.Thread(target=loop, daemon=True).start()
 
     icon.run(setup=setup)
+    if app.restart_requested:
+        # Same command line, new code: `python -m switchyard tray …`.
+        os.execv(sys.executable, [sys.executable, "-m", "switchyard", "tray", *_tray_args(url, check_updates)])
 
 
-def _check():
+def _tray_args(url: str | None, check_updates: bool | None) -> list[str]:
+    args = ["--url", url] if url else []
+    return args + (["--check-updates"] if check_updates else [])
+
+
+def _check(current: str | None = None):
     from .update import check
-    return check()
+    return check(current=current)
 
 
 def main(argv: list[str] | None = None) -> None:

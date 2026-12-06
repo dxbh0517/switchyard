@@ -301,7 +301,7 @@ switchyard tray --url http://127.0.0.1:8100
 
 **Open dashboard** uses the system browser. If the server is unreachable the icon turns red and the menu offers Retry.
 
-Local tray settings (`check_updates`, optional URL) live in `~/.config/switchyard/tray.json` (macOS: `~/Library/Application Support/switchyard/tray.json`, Windows: `%APPDATA%\switchyard\tray.json`). Override the path with `SWITCHYARD_TRAY_CONFIG`.
+Local tray settings (`check_updates`, optional URL, `update_command`) live in `~/.config/switchyard/tray.json` (macOS: `~/Library/Application Support/switchyard/tray.json`, Windows: `%APPDATA%\switchyard\tray.json`). Override the path with `SWITCHYARD_TRAY_CONFIG`.
 
 ### Linux caveats
 
@@ -341,15 +341,19 @@ The tray does not start the server. Start Switchyard first (Docker or `python3 -
 
 ```sh
 switchyard update            # show what's new; ask before installing
-switchyard update --yes      # print notes, then pip-install (never silent)
+switchyard update --yes      # print notes, then install
 ```
 
-The check uses the standard library (`urllib`, `json`) against GitHub releases, then tags, of [dxbh0517/switchyard](https://github.com/dxbh0517/switchyard). No releases yet, being offline, and API rate limits are reported instead of crashing. Compared against the installed `__version__`.
+The check uses the standard library (`urllib`, `json`) against GitHub releases, then tags, of [dxbh0517/switchyard](https://github.com/dxbh0517/switchyard). No releases yet, being offline, and API rate limits are reported instead of crashing. It compares against the version installed on disk (and, in the tray, the version the server reports, whichever is older).
 
-- **pip install** — after you confirm, upgrades from the git tag (`git+https://github.com/dxbh0517/switchyard.git@vX.Y.Z`). PyPI is never used: the `switchyard` name there belongs to an unrelated project.
-- **Docker / source** — notify only, with rebuild / `git pull` instructions. Nothing is installed automatically. An editable install (`pip install -e .`) counts as source, so your checkout is never replaced.
+How an update is installed:
 
-The tray has a **Check for updates** item (same lookup, still confirms before installing). **Check periodically** is off by default; turn it on from the menu to poll GitHub at most once a day.
+- **Update command.** If `SWITCHYARD_UPDATE_CMD` (or `update_command` in the tray config) is set, that shell command is run instead. Use it for setups Switchyard can't update itself, such as a script that runs `git pull`, `docker compose build switchyard` and `docker compose up -d switchyard`.
+- **pip install.** Upgrades from the git tag (`git+https://github.com/dxbh0517/switchyard.git@vX.Y.Z`). PyPI is never used: the `switchyard` name there belongs to an unrelated project.
+- **Git checkout** (including `pip install -e .`). The checkout is fast-forwarded to the tag. A tree with uncommitted changes is refused rather than touched.
+- **Docker without an update command.** Not updated; the message says to set one.
+
+**Tray: one click.** The tray's **Update to X.Y.Z** item installs the update with no dialog. The click is the confirmation. While it works, the item shows the progress. If the update command rebuilt the server, the tray waits until the server answers on the new version. Then it restarts itself on the new code. A failure is shown in the menu and as a notification. **Check periodically** (off by default) polls GitHub at most once a day.
 
 ## Development
 
