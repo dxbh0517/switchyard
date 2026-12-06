@@ -140,15 +140,60 @@ class TrayAppTests(unittest.TestCase):
         client.give_gpu.assert_called_with("vision", STATUS)
         client.set_shared.assert_called_with(True)
 
-    def test_update_needs_a_real_yes_without_dialog(self):
+    def _update_app(self, info, result=(True, "ok"), statuses=None, cfg=None):
+        calls, prompts = [], []
+        app, client = self._app(confirm_fn=lambda *a, **k: prompts.append(a) or False,
+                                check_fn=lambda current=None: calls.append(("check", current)) or info,
+                                apply_fn=lambda i, command=None: calls.append(("install", command)) or result,
+                                sleep_fn=lambda s: None)
+        app.cfg.update(cfg or {})
+        if statuses:
+            client.status.side_effect = statuses
+        app.icon = MagicMock()
+        return app, client, calls, prompts
+
+    def test_update_is_one_click(self):
         from switchyard.update import UpdateInfo
-        info = UpdateInfo(current="0.1.0", latest="0.2.0", tag="v0.2.0", available=True, install="pip")
-        applied = []
-        # confirm_fn mirrors confirm(): with no dialog it returns `default`.
-        app, _ = self._app(confirm_fn=lambda msg, title="Switchyard", default=True: default,
-                           check_fn=lambda: info, apply_fn=lambda i, confirm: applied.append(i))
+        info = UpdateInfo(current="0.1.0", latest="9.0.0", tag="v9.0.0", available=True, install="pip")
+        app, _, calls, prompts = self._update_app(info)
+        app.dispatch("update")
+        self.assertEqual(prompts, [], "the click is the confirmation: no dialog")
+        self.assertEqual(calls[-1], ("install", None))
+        self.assertTrue(app.restart_requested)
+        app.icon.stop.assert_called_once()
+        self.assertFalse(app.updating)
+
+    def test_update_waits_for_a_rebuilt_server(self):
+        from switchyard.client import ApiError
+        from switchyard.update import UpdateInfo
+        info = UpdateInfo(current="0.1.0", latest="9.0.0", tag="v9.0.0", available=True, install="docker")
+        old, new = {**STATUS, "version": "0.1.0"}, {**STATUS, "version": "9.0.0"}
+        app, client, calls, _ = self._update_app(
+            info, cfg={"update_command": "./rebuild.sh"},
+            statuses=[ApiError("restarting"), old, new] + [new] * 20)
+        app.status = old
         app._do_update()
-        self.assertEqual(applied, [], "no dialog must not mean 'install'")
+        self.assertEqual(calls[-1], ("install", "./rebuild.sh"))
+        self.assertEqual(app._update_label, "Updated to 9.0.0")
+        self.assertTrue(app.restart_requested)
+
+    def test_update_failure_and_up_to_date_do_not_restart(self):
+        from switchyard.update import UpdateInfo
+        info = UpdateInfo(current="0.1.0", latest="9.0.0", tag="v9.0.0", available=True, install="source")
+        app, _, _, _ = self._update_app(info, result=(False, "tree has uncommitted changes"))
+        app._do_update()
+        self.assertIn("Update failed: tree has uncommitted changes", app._update_label)
+        self.assertFalse(app.restart_requested)
+        same = UpdateInfo(current="9.0.0", latest="9.0.0", available=False, install="pip")
+        app, _, calls, _ = self._update_app(same)
+        app._do_update()
+        self.assertEqual(app._update_label, "Up to date (9.0.0)")
+        self.assertNotIn("install", [c[0] for c in calls])
+
+    def test_running_version_is_the_oldest(self):
+        app, _ = self._app()
+        app.status = {**STATUS, "version": "0.0.1"}
+        self.assertEqual(app.running_version(), "0.0.1")
 
     def test_clear_aborts_when_confirm_false(self):
         app, client = self._app(confirm_fn=lambda *a, **k: False)

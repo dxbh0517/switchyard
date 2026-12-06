@@ -7,7 +7,9 @@ import json
 import urllib.error
 import unittest
 from email.message import Message
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 from switchyard import __version__
@@ -16,6 +18,8 @@ from switchyard.update import (
     apply,
     check,
     detect_install,
+    install,
+    installed_version,
     newer_than,
     parse_version,
     pip_spec,
@@ -174,9 +178,9 @@ class ApplyTests(unittest.TestCase):
                           available=True, install="pip")
         ran = []
 
-        def fake_run(cmd, check=False):
+        def fake_run(cmd, check=False, **kw):
             ran.append(cmd)
-            return SimpleNamespace(returncode=0)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -205,9 +209,66 @@ class ApplyTests(unittest.TestCase):
         self.assertIn("notes here", info.notes)
         with contextlib.redirect_stdout(io.StringIO()):
             rc = apply(info, confirm=True,
-                       run=lambda cmd, check=False: ran.append(cmd) or SimpleNamespace(returncode=0))
+                       run=lambda cmd, check=False, **kw: ran.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""))
         self.assertEqual(rc, 0)
         self.assertTrue(any("v9.9.9" in str(c) for c in ran))
+
+
+class InstallTests(unittest.TestCase):
+    """install() never asks: the tray's Update click is the confirmation."""
+
+    def _info(self, install="pip"):
+        return UpdateInfo(current="0.1.0", latest="0.2.0", tag="v0.2.0", available=True, install=install)
+
+    def _runner(self, results=None):
+        ran = []
+
+        def run(cmd, **kw):
+            ran.append(cmd)
+            line = " ".join(cmd) if isinstance(cmd, list) else cmd
+            rc, out = next((v for k, v in (results or {}).items() if k in line), (0, ""))
+            return SimpleNamespace(returncode=rc, stdout=out, stderr="boom" if rc else "")
+        return run, ran
+
+    def test_pip(self):
+        run, ran = self._runner()
+        ok, msg = install(self._info(), command="", run=run)
+        self.assertTrue(ok, msg)
+        self.assertIn("git+https://github.com/dxbh0517/switchyard.git@v0.2.0", ran[0])
+
+    def test_update_command_wins_and_reports_failure(self):
+        run, ran = self._runner()
+        ok, _ = install(self._info("docker"), command="./rebuild.sh", run=run)
+        self.assertTrue(ok)
+        self.assertEqual(ran, [["/bin/sh", "-c", "./rebuild.sh"]])
+        run, _ = self._runner({"-c ./rebuild.sh": (2, "")})
+        ok, msg = install(self._info("docker"), command="./rebuild.sh", run=run)
+        self.assertFalse(ok)
+        self.assertIn("exit 2", msg)
+
+    def test_docker_without_command_explains(self):
+        run, ran = self._runner()
+        ok, msg = install(self._info("docker"), command="", run=run)
+        self.assertFalse(ok)
+        self.assertEqual(ran, [])
+        self.assertIn("update command", msg)
+
+    def test_git_checkout_fast_forwards_only_when_clean(self):
+        with patch("switchyard.update.source_root", return_value=Path("/repo")):
+            run, ran = self._runner()
+            ok, msg = install(self._info("source"), command="", run=run)
+            self.assertTrue(ok, msg)
+            self.assertEqual([c[3] for c in ran], ["status", "fetch", "merge"])
+            self.assertIn("v0.2.0", ran[-1])
+            run, ran = self._runner({"porcelain --untracked-files=no": (0, " M switchyard/arbiter.py\n")})
+            ok, msg = install(self._info("source"), command="", run=run)
+            self.assertFalse(ok)
+            self.assertIn("uncommitted changes", msg)
+            self.assertEqual(len(ran), 1)  # nothing fetched or merged
+
+    def test_installed_version_reads_disk(self):
+        from switchyard import __version__
+        self.assertEqual(installed_version(), __version__)
 
 
 if __name__ == "__main__":

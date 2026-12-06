@@ -320,7 +320,15 @@ function renderStatus(s){
     `<div class="card-h"><div><h3>Hub</h3><div class="lane-sub">:${h.port} · MCP at /mcp${h.auth?" · token":""}</div></div><span class="chip ${h.comfy_error?"down":"up"}">${h.comfy_error?"no ComfyUI":"up"}</span></div>
      <div class="stats">${stat("guides", `${n(h.guides_installed||0)}/${n(h.guides||0)}`)}${stat("skills", n(h.skills||0))}${stat("MCP servers", n(h.mcp_servers||0))}${stat("tool calls", n(h.tool_calls||0))}</div>
      <div class="kv">${esc(h.comfy_error || `${h.models||0} ComfyUI model files · ${h.dir}`)}</div>
-     <div class="acts" style="justify-content:flex-start;margin-top:12px"><button data-c="hub" data-a="rescan">Rescan</button></div>`;
+     <div class="kv">${esc(curatorLine(h.curator))}</div>
+     <div class="acts" style="justify-content:flex-start;margin-top:12px"><button data-c="hub" data-a="rescan">Rescan</button><button data-c="hub" data-a="curate" ${h.curator&&h.curator.running?"disabled":""}>Update guides</button></div>`;
+}
+function curatorLine(c){
+  if(!c) return "";
+  if(c.running) return `curator: working · ${c.progress||"starting"}`;
+  const r = c.last_result || {};
+  const last = c.last_run ? ` · last run ${c.last_run}: ${r.written||0} written, ${r.removed||0} removed${r.errors?`, ${r.errors} errors`:""}${r.deferred?`, ${r.deferred} waiting`:""}` : " · never run";
+  return `curator ${c.enabled?"on":"off"} · ${c.guides} auto guides${last}`;
 }
 document.addEventListener("click", e => {
   const b = e.target.closest("button[data-a]"); if(!b) return;

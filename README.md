@@ -18,6 +18,7 @@ Share one NVIDIA GPU between several local AI services without them fighting ove
   - Markdown guides for your ComfyUI models: settings that work, how to prompt each model, which LoRAs exist. Each guide is matched against ComfyUI's live model list, and installed files that no guide covers are listed separately.
   - Shared skills: `SKILL.md` folders.
   - An MCP endpoint, `/mcp`, with tools over the guides and skills. Shared HTTP MCP servers are proxied at `/mcp/<name>`, so a client only has to configure one host. See [docs/hub.md](docs/hub.md).
+  - A curator that keeps the guides current: it detects new ComfyUI models and LoRAs, researches them (file metadata, CivitAI, Hugging Face, your saved workflows), writes a guide for each one with a local LLM, and adds example workflows for t2i, i2i, edit, inpaint, outpaint and upscale. It also keeps a catalog of every installed file. See [docs/curator.md](docs/curator.md).
 - **Dashboard.** Live status (owner, VRAM, wake/sleep) plus the settings that control the stack: which engines are on, which one loads on boot, and the switching knobs. Localhost only; there is no login.
 
 ![Dashboard](docs/dashboard.png)
@@ -184,6 +185,11 @@ Settings come from three places. A value saved in the dashboard (written to `/da
 | `HUB_DIR` | `/data/hub` | live | Library folder: `models/*.md` (guides), `skills/`, `mcp.json` and `ignore.txt`. Re-read every few seconds. |
 | `HUB_SKILLS_DIRS` | _(empty)_ | live | Extra comma-separated folders searched for `*/SKILL.md`. |
 | `HUB_TOKEN` | _(empty)_ | live | When set, every hub request (MCP included) needs `Authorization: Bearer <token>`. |
+| `CURATOR_ENABLED` | `false` | live | Write guides and example workflows for new ComfyUI models and LoRAs automatically ([docs/curator.md](docs/curator.md)). Needs a writable `HUB_DIR`. `switchyard curate` runs it once. |
+| `CURATOR_INTERVAL_SEC` | `1800` | live | How often to check for new files (only while ComfyUI's queue is empty). |
+| `CURATOR_LLM_URL` / `CURATOR_LLM_MODEL` | _(first engine)_ | live | OpenAI-compatible endpoint that writes the guides; `off` writes them from the facts alone. |
+| `CURATOR_ONLINE` | `true` | live | Research files on CivitAI (by hash) and Hugging Face (by file name). |
+| `CURATOR_MODELS_DIR` | _(empty)_ | live | ComfyUI `models` folder, for reading file headers and hashes directly. |
 
 **Dashboard**
 
@@ -295,7 +301,7 @@ switchyard tray --url http://127.0.0.1:8100
 
 **Open dashboard** uses the system browser. If the server is unreachable the icon turns red and the menu offers Retry.
 
-Local tray settings (`check_updates`, optional URL) live in `~/.config/switchyard/tray.json` (macOS: `~/Library/Application Support/switchyard/tray.json`, Windows: `%APPDATA%\switchyard\tray.json`). Override the path with `SWITCHYARD_TRAY_CONFIG`.
+Local tray settings (`check_updates`, optional URL, `update_command`) live in `~/.config/switchyard/tray.json` (macOS: `~/Library/Application Support/switchyard/tray.json`, Windows: `%APPDATA%\switchyard\tray.json`). Override the path with `SWITCHYARD_TRAY_CONFIG`.
 
 ### Linux caveats
 
@@ -335,15 +341,19 @@ The tray does not start the server. Start Switchyard first (Docker or `python3 -
 
 ```sh
 switchyard update            # show what's new; ask before installing
-switchyard update --yes      # print notes, then pip-install (never silent)
+switchyard update --yes      # print notes, then install
 ```
 
-The check uses the standard library (`urllib`, `json`) against GitHub releases, then tags, of [dxbh0517/switchyard](https://github.com/dxbh0517/switchyard). No releases yet, being offline, and API rate limits are reported instead of crashing. Compared against the installed `__version__`.
+The check uses the standard library (`urllib`, `json`) against GitHub releases, then tags, of [dxbh0517/switchyard](https://github.com/dxbh0517/switchyard). No releases yet, being offline, and API rate limits are reported instead of crashing. It compares against the version installed on disk (and, in the tray, the version the server reports, whichever is older).
 
-- **pip install** — after you confirm, upgrades from the git tag (`git+https://github.com/dxbh0517/switchyard.git@vX.Y.Z`). PyPI is never used: the `switchyard` name there belongs to an unrelated project.
-- **Docker / source** — notify only, with rebuild / `git pull` instructions. Nothing is installed automatically. An editable install (`pip install -e .`) counts as source, so your checkout is never replaced.
+How an update is installed:
 
-The tray has a **Check for updates** item (same lookup, still confirms before installing). **Check periodically** is off by default; turn it on from the menu to poll GitHub at most once a day.
+- **Update command.** If `SWITCHYARD_UPDATE_CMD` (or `update_command` in the tray config) is set, that shell command is run instead. Use it for setups Switchyard can't update itself, such as a script that runs `git pull`, `docker compose build switchyard` and `docker compose up -d switchyard`.
+- **pip install.** Upgrades from the git tag (`git+https://github.com/dxbh0517/switchyard.git@vX.Y.Z`). PyPI is never used: the `switchyard` name there belongs to an unrelated project.
+- **Git checkout** (including `pip install -e .`). The checkout is fast-forwarded to the tag. A tree with uncommitted changes is refused rather than touched.
+- **Docker without an update command.** Not updated; the message says to set one.
+
+**Tray: one click.** The tray's **Update to X.Y.Z** item installs the update with no dialog. The click is the confirmation. While it works, the item shows the progress. If the update command rebuilt the server, the tray waits until the server answers on the new version. Then it restarts itself on the new code. A failure is shown in the menu and as a notification. **Check periodically** (off by default) polls GitHub at most once a day.
 
 ## Development
 
