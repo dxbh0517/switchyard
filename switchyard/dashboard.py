@@ -35,7 +35,7 @@ from .plugins import discover
 INDEX = (Path(__file__).parent / "static" / "index.html").read_bytes()
 CSRF_HEADER = "X-Switchyard"
 MUTATING = {"/api/settings", "/api/action", "/api/restart"}
-SECRET_KEYS = ("dashboard_token", "hub_token")
+SECRET_KEYS = ("dashboard_token", "hub_token", "curator_llm_key")
 EXPOSED_NO_TOKEN = (
     "DASHBOARD_HOST is {host} (not loopback) and SWITCHYARD_TOKEN is empty; "
     "anyone who can reach the dashboard can change settings. Set SWITCHYARD_TOKEN, "
@@ -169,6 +169,9 @@ class Dashboard:
             comp.scan(force=True)
             comp.inventory(refresh=True)
             return {"result": comp.status()}
+        if comp_name == "hub" and action == "curate":
+            started = comp.curator.trigger(force=req.get("target") == "force")
+            return {"result": "started" if started else "already running"}
         raise ValueError(f"unknown action {comp_name}.{action}")
 
     def make_handler(self):

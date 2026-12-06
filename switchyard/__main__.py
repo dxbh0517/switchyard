@@ -16,6 +16,7 @@ Commands:
   (none)   Start the arbiter, shim, STT, hub and dashboard
   ctl      Control a running Switchyard (see `switchyard ctl --help`)
   train    Reserve the whole GPU for a trainer: `switchyard train -- python run.py cfg.yml`
+  curate   Research new ComfyUI models and LoRAs and write hub guides for them
   tray     System tray / menu bar icon (pip install -e ".[tray]")
   update   Check GitHub for a newer version
 
@@ -55,6 +56,20 @@ def _parser() -> argparse.ArgumentParser:
                       help="dashboard URL (default: SWITCHYARD_URL or http://127.0.0.1:8100)")
     tray.add_argument("--check-updates", action="store_true",
                       help="enable periodic GitHub update checks (off by default)")
+    cur = sub.add_parser("curate", help="write hub guides + example workflows for new ComfyUI models",
+                         description="Detect installed ComfyUI models and LoRAs that no hand-written guide "
+                                     "documents, research them, and write guides and example workflows into "
+                                     "<hub dir>/models/auto and <hub dir>/workflows.")
+    cur.add_argument("--hub-dir", help="hub library folder (default: HUB_DIR)")
+    cur.add_argument("--comfy-url", help="ComfyUI URL (default: COMFY_URL)")
+    cur.add_argument("--models-dir", help="ComfyUI models folder, for reading headers and hashes")
+    cur.add_argument("--llm-url", help="OpenAI-compatible base URL (…/v1); 'off' for no LLM")
+    cur.add_argument("--llm-model", help="model name at --llm-url")
+    cur.add_argument("--only", help="only files matching this glob or substring")
+    cur.add_argument("--force", action="store_true", help="redo files that already have a guide")
+    cur.add_argument("--offline", action="store_true", help="no CivitAI / Hugging Face lookups")
+    cur.add_argument("--limit", type=int, default=0, help="at most this many files (0 = all)")
+    cur.add_argument("--dry-run", action="store_true", help="print the guides instead of writing them")
     upd = sub.add_parser("update", help="check GitHub for a newer Switchyard and optionally install")
     upd.add_argument("-y", "--yes", action="store_true",
                      help="install after printing release notes (pip installs only; never silent)")
@@ -87,6 +102,27 @@ def serve() -> None:
         time.sleep(3600)
 
 
+def curate(args) -> int:
+    from .hub import Hub
+    settings = Settings()
+    settings.override({k: v for k, v in {"hub_dir": args.hub_dir, "comfy_url": args.comfy_url,
+                                          "curator_models_dir": args.models_dir, "curator_llm_url": args.llm_url,
+                                          "curator_llm_model": args.llm_model}.items() if v})
+    hub = Hub(settings)
+    report = hub.curator.run(force=args.force, only=args.only, online=False if args.offline else None,
+                             dry_run=args.dry_run, limit=args.limit)
+    if args.dry_run:
+        state = report.get("previews") or {}
+        for slug, md in state.items():
+            print(f"===== {slug}.md\n{md}")
+    print(f"{len(report['written'])} written, {len(report['kept'])} kept (edited by hand), "
+          f"{len(report['removed'])} removed, {len(report['errors'])} errors, {report['deferred']} deferred "
+          f"({report['seconds']} s). Library: {hub.root()}")
+    for item, err in report["errors"].items():
+        print(f"  error {item}: {err}")
+    return 1 if report["errors"] else 0
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] == "ctl":
@@ -100,6 +136,8 @@ def main(argv: list[str] | None = None) -> None:
         from .tray import run
         run(url=args.url, check_updates=True if args.check_updates else None)
         return
+    if args.command == "curate":
+        raise SystemExit(curate(args))
     if args.command == "update":
         from .update import main as update_main
         raise SystemExit(update_main(yes=args.yes))

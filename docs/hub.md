@@ -6,7 +6,7 @@ An LLM client that can generate images through ComfyUI still needs to know which
 - **Skills.** Folders that contain a `SKILL.md`, in the Claude / Agent Skills layout.
 - **MCP.** `POST /mcp` is an MCP server (streamable HTTP, JSON responses, no sessions) with tools over the guides and skills. Shared HTTP MCP servers listed in `mcp.json` are proxied at `/mcp/<name>`, so a client configures one host instead of several.
 
-Turn it on with `HUB_ENABLED=true`. It is off by default.
+Turn it on with `HUB_ENABLED=true`. It is off by default. To have guides written for new models automatically, see [curator.md](curator.md).
 
 ## Library layout
 
@@ -90,6 +90,7 @@ The same shape as Claude Desktop and Cursor configs:
 | `list_skills(filter?)` | skill names and descriptions |
 | `get_skill(name, file?)` | `SKILL.md` (with a list of supporting files), or one supporting file |
 | `list_mcp_servers()` | the shared server catalog with proxy URLs |
+| `get_workflow(name, mode?)` | example workflows for a model (API format), written by the [curator](curator.md) |
 
 Guides and skills are also MCP resources (`switchyard://guides/<slug>`, `switchyard://skills/<name>`). The server's `instructions` tell the model to check `comfy_models` and the matching `model_guide` before it writes a ComfyUI prompt.
 

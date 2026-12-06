@@ -22,6 +22,8 @@ REST (all GET, JSON unless noted):
   /skills/<name>        SKILL.md; /skills/<name>/<path> a supporting file
   /mcp-servers          shared MCP server catalog
   /search?q=…           keyword search over guides and skills
+  /workflows/<slug>     example workflow modes for a guide; /workflows/<slug>/<mode> the API JSON
+  /curator              curator status; POST /curator/run starts a run (see curator/__init__.py)
 
 When HUB_TOKEN is set, every request needs Authorization: Bearer <token>.
 Stdlib only.
@@ -168,10 +170,11 @@ class Guide:
     body: str
     path: str
     matched: list[str] = field(default_factory=list)
+    generated: bool = False   # written by the curator (models/auto/); hand-written guides take precedence
 
     def card(self) -> dict:
         return {"slug": self.slug, "title": self.title, "summary": self.summary, "tags": self.tags,
-                "patterns": self.files, "installed": self.matched}
+                "patterns": self.files, "installed": self.matched, "generated": self.generated}
 
 
 @dataclass
@@ -212,6 +215,8 @@ class Hub:
         self._inv: dict[str, list[str]] | None = None
         self._inv_at = 0.0
         self._inv_error: str | None = None
+        from .curator import Curator
+        self.curator = Curator(settings, self)
 
     # -- sources --------------------------------------------------------------
     def root(self) -> Path:
@@ -258,7 +263,9 @@ class Hub:
         if not base.is_dir():
             return out
         seen: set[str] = set()
-        for path in sorted(base.rglob("*.md")):
+        auto = base / "auto"
+        # Hand-written guides first, so on a slug clash the curator's copy is the one dropped.
+        for path in sorted(base.rglob("*.md"), key=lambda p: (auto in p.parents, str(p))):
             try:
                 meta, body = parse_front_matter(_read_text(path))
             except OSError as e:
@@ -272,7 +279,7 @@ class Hub:
             out.append(Guide(slug=slug, title=title,
                              summary=str(meta.get("summary") or meta.get("description") or _first_para(body)),
                              tags=_as_list(meta.get("tags")), files=_as_list(meta.get("files")),
-                             body=body, path=str(path)))
+                             body=body, path=str(path), generated=meta.get("generated") is True))
         return out
 
     def _load_skills(self) -> dict[str, Skill]:
@@ -330,7 +337,7 @@ class Hub:
         return out
 
     # -- ComfyUI inventory -----------------------------------------------------
-    def _comfy_get(self, path: str, timeout: float = 10):
+    def comfy_get(self, path: str, timeout: float = 10):
         u = urlparse(self.s.get("comfy_url"))
         conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
         try:
@@ -350,13 +357,13 @@ class Hub:
             if fresh and not refresh:
                 return self._inv
         try:
-            folders = self._comfy_get("/models")
+            folders = self.comfy_get("/models")
             skip = self.ignored()
             inv: dict[str, list[str]] = {}
             for folder in folders or []:
                 if not isinstance(folder, str) or folder in SKIP_FOLDERS:
                     continue
-                files = self._comfy_get("/models/" + quote(folder))
+                files = self.comfy_get("/models/" + quote(folder))
                 kept = sorted(str(f) for f in files or [] if self._keep(folder, str(f), skip))
                 if kept:
                     inv[folder] = kept
@@ -414,9 +421,13 @@ class Hub:
             if g.slug == ks or g.title.lower() == k.lower():
                 return g
         kl = k.lower()
-        for g in guides:  # an installed file, by full path or file name
-            if any(kl == m.lower() or m.lower().endswith("/" + kl) for m in g.matched):
-                return g
+        by_file = [g for g in guides  # an installed file, by full path or file name
+                   if any(kl == m.lower() or m.lower().endswith("/" + kl) for m in g.matched)]
+        # A guide that names the file exactly beats one that covers its folder with a glob.
+        exact = [g for g in by_file if any(not any(c in p for c in "*?[") and
+                                           (kl == p.lower() or p.lower().endswith("/" + kl)) for p in g.files)]
+        if exact or by_file:
+            return (exact or by_file)[0]
         for g in guides:  # a pattern; a bare file name only matches a pattern's own name part
             for p in g.files:
                 name = p.rsplit("/", 1)[-1]
@@ -426,6 +437,18 @@ class Hub:
             if ks and (ks in g.slug or kl in g.title.lower()):
                 return g
         return None
+
+    def workflows(self, slug: str) -> list[str]:
+        """Example workflow modes stored for a guide (<hub_dir>/workflows/<slug>/<mode>.json)."""
+        if not re.fullmatch(r"[a-z0-9-]+", slug or ""):
+            return []
+        d = self.root() / "workflows" / slug
+        return sorted(p.stem for p in d.glob("*.json")) if d.is_dir() else []
+
+    def workflow(self, slug: str, mode: str) -> dict | None:
+        if mode not in self.workflows(slug) or not re.fullmatch(r"[a-z0-9_-]+", mode):
+            return None
+        return json.loads(_read_text(self.root() / "workflows" / slug / f"{mode}.json"))
 
     def skills(self) -> list[Skill]:
         self.scan()
@@ -504,7 +527,8 @@ class Hub:
         return {"port": self.s.boot["hub_port"], "dir": str(self.root()),
                 "guides": len(guides), "guides_installed": documented, "skills": len(skills),
                 "mcp_servers": len(servers), "models": sum(len(v) for v in (inv or {}).values()),
-                "comfy_error": err, "auth": bool(self.token()), **self.stats.snapshot()}
+                "comfy_error": err, "auth": bool(self.token()), "generated": sum(1 for g in guides if g.generated),
+                "curator": self.curator.status(), **self.stats.snapshot()}
 
     def token(self) -> str:
         return (self.s.get("hub_token") or "").strip()
@@ -527,6 +551,12 @@ class Hub:
          "inputSchema": {"type": "object", "properties": {"query": {"type": "string"},
                                                           "limit": {"type": "integer", "minimum": 1, "maximum": 20}},
                          "required": ["query"]}},
+        {"name": "get_workflow",
+         "description": "Example ComfyUI workflow (API format JSON) for a model: by guide slug, title or model "
+                        "file name, and a mode such as t2i, i2i, edit, inpaint, outpaint, upscale or lora. "
+                        "Without a mode, lists the modes available.",
+         "inputSchema": {"type": "object", "properties": {"name": {"type": "string"},
+                                                          "mode": {"type": "string"}}, "required": ["name"]}},
         {"name": "list_skills",
          "description": "List the shared skills (name and when to use each).",
          "inputSchema": {"type": "object", "properties": {"filter": {"type": "string",
@@ -552,7 +582,23 @@ class Hub:
                 slugs = ", ".join(x.slug for x in self.guides())
                 raise LookupError(f"no guide for {args.get('name')!r}. Guides: {slugs}")
             files = "\n".join(f"- {f}" for f in g.matched) or "- (none installed)"
-            return f"{g.body}\n\n## Installed files covered by this guide\n{files}\n"
+            text = f"{g.body}\n\n## Installed files covered by this guide\n{files}\n"
+            modes = self.workflows(g.slug)
+            if modes:
+                text += f"\nExample workflows: get_workflow(name=\"{g.slug}\", mode=one of {', '.join(modes)})\n"
+            return text
+        if name == "get_workflow":
+            g = self.guide(str(args.get("name", "")))
+            if not g:
+                raise LookupError(f"no guide for {args.get('name')!r}")
+            modes = self.workflows(g.slug)
+            mode = str(args.get("mode") or "").strip().lower()
+            if not mode:
+                return json.dumps({"guide": g.slug, "modes": modes})
+            wf = self.workflow(g.slug, mode)
+            if wf is None:
+                raise LookupError(f"no {mode!r} workflow for {g.slug}; available: {', '.join(modes) or 'none'}")
+            return json.dumps(wf, indent=1)
         if name == "search_guides":
             limit = max(1, min(int(args.get("limit") or 8), 20))
             hits = self.search(str(args.get("query", "")), limit)
@@ -686,7 +732,8 @@ class Hub:
                             "name": "switchyard-hub", "version": __version__,
                             "mcp": f"{self.base_url()}/mcp",
                             "endpoints": ["/models", "/guides", "/guides/<slug>", "/skills",
-                                          "/skills/<name>[/<file>]", "/mcp-servers", "/search?q="]})
+                                          "/skills/<name>[/<file>]", "/mcp-servers", "/search?q=",
+                                          "/workflows/<slug>[/<mode>]", "/curator"]})
                     if path == "/models":
                         return self.send_json(200, hub.models((q.get("folder") or [None])[0],
                                                               "refresh" in q))
@@ -719,6 +766,16 @@ class Hub:
                         return self.send_json(200, hub.servers(self.base_url()))
                     if path == "/search":
                         return self.send_json(200, hub.search((q.get("q") or [""])[0]))
+                    if path == "/curator":
+                        return self.send_json(200, hub.curator.status())
+                    if path.startswith("/workflows/"):
+                        slug, _, mode = path[len("/workflows/"):].partition("/")
+                        if not mode:
+                            return self.send_json(200, {"guide": slug, "modes": hub.workflows(slug)})
+                        wf = hub.workflow(slug, mode)
+                        if wf is None:
+                            return self.send_json(404, {"error": "no such workflow"})
+                        return self.send_json(200, wf)
                     self.send_json(404, {"error": "not found"})
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -728,6 +785,14 @@ class Hub:
                     return
                 if urlparse(self.path).path.startswith("/mcp"):
                     return self.mcp()
+                if urlparse(self.path).path.rstrip("/") == "/curator/run":
+                    try:
+                        req = json.loads(self.body() or b"{}") or {}
+                    except ValueError:
+                        req = {}
+                    started = hub.curator.trigger(force=bool(req.get("force")), only=req.get("only") or None)
+                    return self.send_json(202 if started else 409,
+                                          {"started": started, "status": hub.curator.status()})
                 self.send_json(405, {"error": "method not allowed"})
 
             def do_DELETE(self):  # noqa: N802
@@ -823,6 +888,7 @@ class Hub:
                    "can read the guides and skills and use the proxied MCP servers. Set HUB_HOST or "
                    "HUB_TOKEN.", "warn")
         threading.Thread(target=self.inventory, daemon=True).start()
+        self.curator.start()
         self.server = Server((host, port), self.make_handler())
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 

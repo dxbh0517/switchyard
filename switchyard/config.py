@@ -47,6 +47,7 @@ SECTIONS = {
     "vram": "VRAM probe",
     "budget": "Shared VRAM budget",
     "reserve": "System reserve",
+    "curator": "Model curator",
 }
 
 FIELDS: list[Field] = [
@@ -151,6 +152,28 @@ FIELDS: list[Field] = [
     Field("hub_token", "hub", "API token", "str", "", "HUB_TOKEN",
           help="When set, clients need Authorization: Bearer <token> (MCP included). "
                "Write-only: the current value is never shown here."),
+    Field("curator_enabled", "hub", "Auto-update guides", "bool", False, "CURATOR_ENABLED", section="curator",
+          help="Watch ComfyUI for new models and LoRAs; research each one and write a guide with example "
+               "workflows into <library>/models/auto. Needs a writable library folder."),
+    Field("curator_interval_sec", "hub", "Check every (s)", "int", 1800, "CURATOR_INTERVAL_SEC", section="curator",
+          min=60, help="Runs only while ComfyUI's queue is empty."),
+    Field("curator_llm_url", "hub", "LLM URL", "str", "", "CURATOR_LLM_URL", section="curator",
+          help="OpenAI-compatible base URL (…/v1) that writes the guides. Empty = the first enabled engine "
+               "through Switchyard; 'off' = write guides from the facts alone."),
+    Field("curator_llm_model", "hub", "LLM model", "str", "", "CURATOR_LLM_MODEL", section="curator",
+          help="Empty = the first model the URL lists."),
+    Field("curator_llm_key", "hub", "LLM API key", "str", "", "CURATOR_LLM_KEY", section="curator",
+          help="Only for a remote OpenAI-compatible server. Write-only."),
+    Field("curator_online", "hub", "Research online", "bool", True, "CURATOR_ONLINE", section="curator",
+          help="Look files up on CivitAI (by hash) and Hugging Face (by file name). Sends hashes and file "
+               "names to those sites."),
+    Field("curator_models_dir", "hub", "ComfyUI models folder", "str", "", "CURATOR_MODELS_DIR", section="curator",
+          help="Optional. When readable, file headers and hashes are read directly (better identification); "
+               "otherwise metadata comes from ComfyUI's API."),
+    Field("curator_hash_max_mb", "hub", "Hash files up to (MB)", "int", 2048, "CURATOR_HASH_MAX_MB", section="curator",
+          min=0, help="LoRAs without an embedded hash are hashed for the CivitAI lookup if no larger than this."),
+    Field("curator_max_per_run", "hub", "Files per run", "int", 8, "CURATOR_MAX_PER_RUN", section="curator",
+          min=0, help="0 = no limit. The rest wait for the next run."),
     # Dashboard -----------------------------------------------------------------
     Field("dashboard_host", "dashboard", "Listen host", "str", "127.0.0.1", "DASHBOARD_HOST", live=False,
           help="127.0.0.1 keeps the dashboard local. 0.0.0.0 exposes it; set SWITCHYARD_TOKEN if you do."),
@@ -348,6 +371,12 @@ class Settings:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.saved, indent=2))
         tmp.replace(self.path)
+
+    def override(self, changes: dict) -> None:
+        """Change values for this process only (command-line flags); nothing is saved."""
+        with self._lock:
+            for k, v in changes.items():
+                self._values[k] = _coerce(BY_KEY[k], v)
 
     def reset(self, key: str) -> dict:
         """Forget a saved override (falls back to env/default after restart)."""

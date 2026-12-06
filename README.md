@@ -18,6 +18,7 @@ Share one NVIDIA GPU between several local AI services without them fighting ove
   - Markdown guides for your ComfyUI models: settings that work, how to prompt each model, which LoRAs exist. Each guide is matched against ComfyUI's live model list, and installed files that no guide covers are listed separately.
   - Shared skills: `SKILL.md` folders.
   - An MCP endpoint, `/mcp`, with tools over the guides and skills. Shared HTTP MCP servers are proxied at `/mcp/<name>`, so a client only has to configure one host. See [docs/hub.md](docs/hub.md).
+  - A curator that keeps the guides current: it detects new ComfyUI models and LoRAs, researches them (file metadata, CivitAI, Hugging Face, your saved workflows), writes a guide for each one with a local LLM, and adds example workflows for t2i, i2i, edit, inpaint, outpaint and upscale. It also keeps a catalog of every installed file. See [docs/curator.md](docs/curator.md).
 - **Dashboard.** Live status (owner, VRAM, wake/sleep) plus the settings that control the stack: which engines are on, which one loads on boot, and the switching knobs. Localhost only; there is no login.
 
 ![Dashboard](docs/dashboard.png)
@@ -184,6 +185,11 @@ Settings come from three places. A value saved in the dashboard (written to `/da
 | `HUB_DIR` | `/data/hub` | live | Library folder: `models/*.md` (guides), `skills/`, `mcp.json` and `ignore.txt`. Re-read every few seconds. |
 | `HUB_SKILLS_DIRS` | _(empty)_ | live | Extra comma-separated folders searched for `*/SKILL.md`. |
 | `HUB_TOKEN` | _(empty)_ | live | When set, every hub request (MCP included) needs `Authorization: Bearer <token>`. |
+| `CURATOR_ENABLED` | `false` | live | Write guides and example workflows for new ComfyUI models and LoRAs automatically ([docs/curator.md](docs/curator.md)). Needs a writable `HUB_DIR`. `switchyard curate` runs it once. |
+| `CURATOR_INTERVAL_SEC` | `1800` | live | How often to check for new files (only while ComfyUI's queue is empty). |
+| `CURATOR_LLM_URL` / `CURATOR_LLM_MODEL` | _(first engine)_ | live | OpenAI-compatible endpoint that writes the guides; `off` writes them from the facts alone. |
+| `CURATOR_ONLINE` | `true` | live | Research files on CivitAI (by hash) and Hugging Face (by file name). |
+| `CURATOR_MODELS_DIR` | _(empty)_ | live | ComfyUI `models` folder, for reading file headers and hashes directly. |
 
 **Dashboard**
 
