@@ -174,6 +174,10 @@ FIELDS: list[Field] = [
           min=0, help="LoRAs without an embedded hash are hashed for the CivitAI lookup if no larger than this."),
     Field("curator_max_per_run", "hub", "Files per run", "int", 8, "CURATOR_MAX_PER_RUN", section="curator",
           min=0, help="0 = no limit. The rest wait for the next run."),
+    Field("curator_concurrency", "hub", "Curate in parallel", "int", 4, "CURATOR_CONCURRENCY",
+          section="curator", min=1, max=8,
+          help="Files curated at the same time. Online lookups and LLM writes are I/O-bound; "
+               "1 keeps the old sequential behaviour."),
     # Dashboard -----------------------------------------------------------------
     Field("dashboard_host", "dashboard", "Listen host", "str", "127.0.0.1", "DASHBOARD_HOST", live=False,
           help="127.0.0.1 keeps the dashboard local. 0.0.0.0 exposes it; set SWITCHYARD_TOKEN if you do."),

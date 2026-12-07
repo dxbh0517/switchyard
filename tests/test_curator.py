@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -104,10 +105,15 @@ Euler, 4 steps, CFG 1. The `documented` LoRA adds film grain.
 
 
 class FakeComfy(BaseHTTPRequestHandler):
+    LATENCY_S = 0.0  # scripts/bench.py raises this so I/O-bound parallelism shows up
+    protocol_version = "HTTP/1.1"  # keep-alive: matches httputil.Handler and the real servers
+
     def log_message(self, *a):
         pass
 
     def _send(self, body, code=200):
+        if self.LATENCY_S:
+            time.sleep(self.LATENCY_S)
         raw = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(raw)))
@@ -137,6 +143,8 @@ class FakeComfy(BaseHTTPRequestHandler):
 
 class FakeLLM(BaseHTTPRequestHandler):
     calls: list = []
+    LATENCY_S = 0.0
+    protocol_version = "HTTP/1.1"  # keep-alive, like the real OpenAI-compatible servers
 
     def log_message(self, *a):
         pass
@@ -151,6 +159,8 @@ class FakeLLM(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
         FakeLLM.calls.append(body)
+        if self.LATENCY_S:
+            time.sleep(self.LATENCY_S)
         text = ("<think>hmm</think>SUMMARY: Inkwash style LoRA for Klein; 4 steps, CFG 1.\nTAGS: style, ink\n---\n"
                 "# Ignored title\n## What it is\nAn ink wash style. <b>bold</b>\n\n## Settings that work\n- 4 steps")
         raw = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
@@ -295,6 +305,24 @@ class CuratorTest(unittest.TestCase):
         self.assertIn("upscale_models/RealESRGAN_x4plus.safetensors", rep["removed"])
         self.assertFalse((auto / "auto-realesrgan-x4plus.md").exists())
         self.assertFalse((self.root / "workflows" / "auto-realesrgan-x4plus").exists())
+
+    def test_inventory_cache_is_ttl_fresh(self):
+        """comfy_get caches for COMFY_GET_TTL; inventory(refresh=True) re-reads it."""
+        inv = self.hub.inventory(refresh=True)
+        self.assertIn("upscale_models", inv)
+        INVENTORY["upscale_models"] = []
+        try:
+            self.assertEqual(self.hub.inventory(), inv)          # cached: stale on purpose
+            fresh = self.hub.inventory(refresh=True)
+            self.assertNotIn("upscale_models", fresh)            # refresh sees the change
+        finally:
+            INVENTORY["upscale_models"] = ["RealESRGAN_x4plus.safetensors"]
+            self.hub._inv_at = 0.0
+        self.assertIsNotNone(self.hub.inventory())  # re-reads from the fake ComfyUI
+
+
+if __name__ == "__main__":
+    unittest.main()
 
     def test_no_llm_fallback_and_limit(self):
         self.s.override({"curator_llm_url": "off"})

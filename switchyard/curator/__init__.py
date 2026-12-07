@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -172,7 +173,7 @@ class Curator:
 
     def _comfy_idle(self) -> bool:
         try:
-            q = self.hub.comfy_get("/queue", timeout=5) or {}
+            q = self.hub.comfy_get("/queue", timeout=5, ttl=0) or {}
             return not q.get("queue_running") and not q.get("queue_pending")
         except Exception:
             return False
@@ -259,16 +260,36 @@ class Curator:
 
         report = {"at": _now(), "written": [], "kept": [], "errors": {}, "removed": [], "deferred": len(skipped),
                   "llm": bool(llm), "online": online, "dry_run": dry_run}
-        for i, item in enumerate(targets, 1):
-            self._progress = f"{i}/{len(targets)} {item}"
+        # Files are curated independently (each gets its own research cache slot), so run
+        # them with bounded concurrency: online lookups and LLM writes are I/O-bound and
+        # sequential runs were the slow part of a first pass.
+        workers = max(1, int(self.get("curator_concurrency")))
+        results: dict[str, tuple[str, dict]] = {}
+        lock = threading.Lock()
+
+        def one(i_item):
+            i, item = i_item
+            with lock:
+                self._progress = f"{i}/{len(targets)} {item}"
             log(C, f"curating {item} ({i}/{len(targets)})")
             try:
                 entry = self._curate(item, inv, hand, saved, info, files.get(item) or {}, llm, online, force,
                                      taken={e.get("slug") for k, e in files.items() if k != item}, dry_run=dry_run)
+                return i, item, entry, None
             except Exception as e:  # one bad file must not stop the run
                 log(C, f"{item}: {e}", "warn")
-                report["errors"][item] = str(e)
-                files[item] = {**(files.get(item) or {}), "error": str(e), "at": _now()}
+                return i, item, None, str(e)
+
+        done = list(enumerate(targets, 1))
+        if workers == 1 or len(done) <= 1:
+            gathered = [one(x) for x in done]
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, len(done))) as pool:
+                gathered = list(pool.map(one, done))
+        for _, item, entry, err in sorted(gathered):
+            if err is not None:
+                report["errors"][item] = err
+                files[item] = {**(files.get(item) or {}), "error": err, "at": _now()}
                 continue
             if dry_run:
                 report.setdefault("previews", {})[entry["slug"]] = entry.pop("preview", "")
