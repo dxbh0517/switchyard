@@ -78,6 +78,7 @@ switchyard curate --offline --llm-url off --models-dir /srv/ComfyUI/models --hub
 | `CURATOR_MODELS_DIR` | | ComfyUI's `models` folder, read-only is fine. Gives better identification (tensor names, size) and hashes for the CivitAI lookup. |
 | `CURATOR_HASH_MAX_MB` | `2048` | Largest LoRA to hash when it has no embedded hash. |
 | `CURATOR_MAX_PER_RUN` | `8` | Files per run (0 = all). The rest wait for the next run. |
+| `CURATOR_CONCURRENCY` | `4` | Files curated at the same time (1–8). Research and LLM writes are I/O-bound. |
 
 With Docker, mount the library read-write, and the models folder read-only if you want headers and hashes:
 

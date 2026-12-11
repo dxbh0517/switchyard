@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -104,10 +105,15 @@ Euler, 4 steps, CFG 1. The `documented` LoRA adds film grain.
 
 
 class FakeComfy(BaseHTTPRequestHandler):
+    LATENCY_S = 0.0  # scripts/bench.py raises this so I/O-bound parallelism shows up
+    protocol_version = "HTTP/1.1"  # keep-alive: matches httputil.Handler and the real servers
+
     def log_message(self, *a):
         pass
 
     def _send(self, body, code=200):
+        if self.LATENCY_S:
+            time.sleep(self.LATENCY_S)
         raw = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(raw)))
@@ -137,6 +143,8 @@ class FakeComfy(BaseHTTPRequestHandler):
 
 class FakeLLM(BaseHTTPRequestHandler):
     calls: list = []
+    LATENCY_S = 0.0
+    protocol_version = "HTTP/1.1"  # keep-alive, like the real OpenAI-compatible servers
 
     def log_message(self, *a):
         pass
@@ -151,6 +159,8 @@ class FakeLLM(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
         FakeLLM.calls.append(body)
+        if self.LATENCY_S:
+            time.sleep(self.LATENCY_S)
         text = ("<think>hmm</think>SUMMARY: Inkwash style LoRA for Klein; 4 steps, CFG 1.\nTAGS: style, ink\n---\n"
                 "# Ignored title\n## What it is\nAn ink wash style. <b>bold</b>\n\n## Settings that work\n- 4 steps")
         raw = json.dumps({"choices": [{"message": {"content": text}}]}).encode()
@@ -295,6 +305,18 @@ class CuratorTest(unittest.TestCase):
         self.assertIn("upscale_models/RealESRGAN_x4plus.safetensors", rep["removed"])
         self.assertFalse((auto / "auto-realesrgan-x4plus.md").exists())
         self.assertFalse((self.root / "workflows" / "auto-realesrgan-x4plus").exists())
+
+    def test_parallel_files_with_the_same_stem_get_their_own_guide(self):
+        INVENTORY["loras"] = [*INVENTORY["loras"], "a/twin.safetensors", "b/twin.safetensors"]
+        try:
+            rep = self.cur.run(limit=0)
+        finally:
+            INVENTORY["loras"] = INVENTORY["loras"][:-2]
+        twins = [s for s in rep["written"] if s.startswith("auto-twin")]
+        self.assertEqual(rep["errors"], {})
+        self.assertEqual(len(set(twins)), 2)
+        for slug in twins:
+            self.assertTrue((self.root / "models" / "auto" / f"{slug}.md").exists())
 
     def test_no_llm_fallback_and_limit(self):
         self.s.override({"curator_llm_url": "off"})

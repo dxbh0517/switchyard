@@ -33,15 +33,17 @@ across the network.
             requests fail fast with HTTP 503 until a later probe recovers it.
 
 GET /gpu/status on any engine port returns the state as JSON. Responses are streamed.
+
+The HTTP side (the engine listen-port handler, /gpu/* APIs, health probes) lives in
+`arbiter_http.py`; the GPU policy (who owns the card, wake/sleep, training leases)
+stays here.
 """
 from __future__ import annotations
 
 import http.client
-import json
 import threading
 import time
 import uuid
-from urllib.parse import parse_qs, urlparse
 
 from . import analytics
 from .backends import ComfyBackend, VllmBackend
@@ -51,13 +53,10 @@ from .config import Settings
 from .estimate import estimate_from_engine
 from .events import Counters, log
 from .gpu import GpuProbe
-from .httputil import Handler, Server
+from .httputil import Server
+from .arbiter_http import _health_view, strip_images  # noqa: F401  (re-exported for tests/plugins)
 
-INFER_PREFIXES = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses",
-                  "/v1/audio", "/v1/messages", "/tokenize", "/detokenize")
-IMAGE_PART_TYPES = {"image_url", "input_image", "image", "video_url", "input_video"}
 C = "arbiter"
-
 
 TRAINING_TTL_DEFAULT = 300
 TRAINING_TTL_MIN = 30
@@ -89,35 +88,6 @@ class EngineUnavailable(RuntimeError):
 def _blank_health() -> dict:
     return {"status": "unknown", "last_error": None, "consecutive_failures": 0,
             "checked_at": None, "seen_up": False}
-
-
-def _health_view(h: dict) -> dict:
-    return {"status": h["status"], "last_error": h["last_error"],
-            "consecutive_failures": h["consecutive_failures"],
-            "checked_at": None if not h["checked_at"] else round(h["checked_at"], 3)}
-
-
-def strip_images(body: bytes | None) -> tuple[bytes | None, int]:
-    """Replace image parts in a chat request with a text note (for text-only engines)."""
-    if not body:
-        return body, 0
-    try:
-        req = json.loads(body)
-    except ValueError:
-        return body, 0
-    n = 0
-    for msg in req.get("messages") or []:
-        content = msg.get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            new = []
-            for part in content:
-                if isinstance(part, dict) and part.get("type") in IMAGE_PART_TYPES:
-                    n += 1
-                    new.append({"type": "text", "text": "[image omitted: this model is text-only]"})
-                else:
-                    new.append(part)
-            msg["content"] = new
-    return (json.dumps(req).encode(), n) if n else (body, 0)
 
 
 class Arbiter:
@@ -162,6 +132,10 @@ class Arbiter:
         self.ram: dict = {"total_mb": None, "available_mb": None}  # host RAM, refreshed by ram_guard
         self.psi: dict | None = None                        # memory pressure (PSI), Linux only
         self.ram_low_since: float | None = None
+
+    def make_handler(self, engine: str):
+        from .arbiter_http import make_handler
+        return make_handler(self, engine)
 
     # ------------------------------------------------------------ settings
     def shared(self) -> bool:
@@ -227,6 +201,7 @@ class Arbiter:
         return [e for e, t in self.state["loading_until"].items() if e != exclude and now < t]
 
     def backend(self, engine, method, path, body=None, headers=None, timeout=600.0):
+        """Open a connection to an engine's backend; returns (conn, response)."""
         cfg = self.engines[engine]
         conn = http.client.HTTPConnection(cfg["host"], cfg["port"], timeout=timeout)
         try:
@@ -254,11 +229,6 @@ class Arbiter:
                 and time.time() >= self.state["loading_until"][engine]):
             return h
         return None
-
-    def _raise_if_unavailable(self, engine: str) -> None:
-        h = self.unavailable(engine)
-        if h:
-            raise EngineUnavailable(engine, h, self.retry_after())
 
     def _record_health(self, slot: dict, name: str, status: str, error: str | None) -> None:
         prev = slot["status"]
@@ -309,6 +279,11 @@ class Arbiter:
         if self.state["owner"] == engine:
             self.state["owner"] = next(
                 (e for e in self.engines if e != engine and self.sleeping[e] is False), None)
+
+    def _raise_if_unavailable(self, engine: str) -> None:
+        h = self.unavailable(engine)
+        if h:
+            raise EngineUnavailable(engine, h, self.retry_after())
 
     def _admit(self, engine: str) -> None:
         self.state["owner"] = engine
@@ -1080,127 +1055,10 @@ class Arbiter:
 
     def health_monitor(self) -> None:
         """Probe engines and ComfyUI. HTTP runs outside `self.cond`."""
-        while True:
-            results = {e: self.probe_engine_health(e) for e in self.engines}
-            comfy = self.probe_comfy_health()
-            with self.cond:
-                for e, (status, err) in results.items():
-                    if status != "healthy" and e in self.waking:
-                        continue
-                    self._record_health(self.health[e], e, status, err)
-                    if (self.unavailable(e) and self.state["owner"] == e
-                            and self.state["inflight"][e] == 0):
-                        self._release_owner(e)
-                self._record_health(self.comfy_health, "ComfyUI", *comfy)
-                self.cond.notify_all()
-            time.sleep(self.s.get("health_interval_sec"))
+        from .arbiter_http import health_monitor
+        health_monitor(self)
 
     # ------------------------------------------------------------ HTTP
-    def make_handler(self, engine: str):
-        arb = self
-
-        class EngineHandler(Handler):
-            def _gpu_api(self, body: bytes) -> bool:
-                u = urlparse(self.path)
-                p = u.path
-                if p == "/gpu/status":
-                    self.send_json(200, arb.status())
-                elif p == "/gpu/acquire" and self.command == "POST":
-                    arb.comfy_acquire()
-                    self.send_json(200, {"owner": "comfy"})
-                elif p == "/gpu/release" and self.command == "POST":
-                    arb.comfy_release()
-                    self.send_json(200, {"released": True})
-                elif p in ("/gpu/loading", "/gpu/qwen-loading") and self.command == "POST":
-                    default = "qwen" if p == "/gpu/qwen-loading" else engine
-                    name = (parse_qs(u.query).get("engine") or [default])[0]
-                    if name not in arb.engines:
-                        self.send_json(404, {"error": f"unknown engine {name}"})
-                    else:
-                        arb.engine_loading(name)
-                        self.send_json(200, {"loading": name, "max_sec": arb.s.get("loading_max_sec")})
-                elif p.startswith("/gpu/training/") and self.command == "POST":
-                    self._training_api(p.rsplit("/", 1)[1], parse_qs(u.query))
-                else:
-                    return False
-                return True
-
-            def _training_api(self, op: str, qs: dict) -> None:
-                def q(name):
-                    return (qs.get(name) or [""])[0]
-                try:
-                    if op == "begin":
-                        try:
-                            ttl = float(q("ttl") or TRAINING_TTL_DEFAULT)
-                        except ValueError:
-                            self.send_json(400, {"error": "ttl must be a number"})
-                            return
-                        self.send_json(200, arb.training_begin(q("reason")[:200], ttl))
-                    elif op == "renew":
-                        self.send_json(200, arb.training_renew(q("lease")))
-                    elif op == "end":
-                        self.send_json(200, arb.training_end(q("lease")))
-                    else:
-                        self.send_json(404, {"error": f"unknown training op {op}"})
-                except TrainingConflict as e:
-                    self.send_json(409, {"error": str(e), "training": arb._training_view()})
-                except LeaseLost as e:
-                    self.send_json(410, {"error": str(e)})
-
-            def proxy(self) -> None:
-                body = self.body() or None
-                if self.path.startswith("/gpu/") and self._gpu_api(body or b""):
-                    return
-                path = urlparse(self.path).path
-                infer = path.startswith(INFER_PREFIXES)
-                if arb.text_only(engine) and path.startswith("/v1/chat/completions"):
-                    body, n = strip_images(body)
-                    if n:
-                        log(C, f"stripped {n} image part(s) from a request to text-only {engine}")
-                down = arb.unavailable(engine)
-                if down and not infer:
-                    err = EngineUnavailable(engine, down, arb.retry_after())
-                    arb.stats[engine].inc("errors")
-                    self.send_json(503, {"error": str(err), "engine": engine, "health": err.health},
-                                   extra={"Retry-After": str(err.retry_after)})
-                    return
-                if infer:
-                    try:
-                        arb.engine_enter(engine)
-                    except EngineUnavailable as e:
-                        arb.stats[engine].inc("errors")
-                        self.send_json(503, {"error": str(e), "engine": e.engine, "health": e.health},
-                                       extra={"Retry-After": str(e.retry_after)})
-                        return
-                    except Exception as e:
-                        arb.stats[engine].inc("errors")
-                        self.send_json(503, {"error": str(e)},
-                                       extra={"Retry-After": str(arb.retry_after())})
-                        return
-                    arb.stats[engine].inc("requests")
-                try:
-                    try:
-                        conn, resp = arb.backend(engine, self.command, self.path, body=body,
-                                                 headers=self.forward_headers(), timeout=900)
-                    except Exception as e:
-                        if infer:
-                            arb.stats[engine].inc("errors")
-                        self.send_json(502, {"error": f"{engine} backend unavailable: {e}"})
-                        return
-                    try:
-                        if infer and resp.status >= 400:
-                            arb.stats[engine].inc("errors")
-                        self.relay(resp)
-                    finally:
-                        conn.close()
-                finally:
-                    if infer:
-                        arb.engine_exit(engine)
-
-            do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = proxy  # noqa: N815
-
-        return EngineHandler
-
     def start(self) -> None:
         host = self.s.get("listen_host")
         mode = "shared" if self.shared() else "exclusive"
