@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68.2.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -37,14 +37,16 @@ dependencies = []
 stt = [
   "torch",
   "torchaudio",
-  "transformers>=5.16.0",
+  # transformers >= 5.21 requires Python >= 3.11; keep 3.10 on the last compatible floor.
+  "transformers>=5.26.0; python_version >= '3.11'",
+  "transformers>=5.16.0; python_version < '3.11'",
   "numpy",
 ]
 nvml = ["nvidia-ml-py"]
 tray = [
-  "pystray>=0.19",
-  "pillow>=10",
-  "psutil>=5.9",
+  "pystray>=0.19.5",
+  "pillow>=10.4.0",
+  "psutil>=5.9.8",
 ]
 dev = []
 

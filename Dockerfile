@@ -8,7 +8,7 @@ RUN if [ "$WITH_STT" = "1" ] && ! command -v ffmpeg >/dev/null; then \
       apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*; fi
 RUN if [ "$WITH_STT" = "1" ]; then \
       pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu \
-   && pip install --no-cache-dir "transformers>=5.16.0" numpy; fi
+   && pip install --no-cache-dir "transformers>=5.26.0; python_version >= '3.11'" "transformers>=5.16.0; python_version < '3.11'" numpy; fi
 COPY switchyard /app/switchyard
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 SWITCHYARD_SETTINGS=/data/settings.json
