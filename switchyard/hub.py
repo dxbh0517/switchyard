@@ -50,7 +50,6 @@ C = "hub"
 MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INVENTORY_TTL = 60.0
 SCAN_TTL = 5.0
-COMFY_GET_TTL = 30.0  # /object_info and friends change only when ComfyUI restarts
 MAX_FILE_BYTES = 512 * 1024
 SKILL_DEPTH = 3
 SKIP_FOLDERS = {"configs", "custom_nodes"}  # ComfyUI folders that hold no model weights
@@ -216,10 +215,6 @@ class Hub:
         self._inv: dict[str, list[str]] | None = None
         self._inv_at = 0.0
         self._inv_error: str | None = None
-        # TTL cache for the curator's repeated ComfyUI GETs (/object_info, /queue,
-        # per-file metadata). Same pattern as gpu.py and backends.py.
-        self._comfy_cache: dict[str, tuple[float, object]] = {}
-        self._comfy_cache_lock = threading.Lock()
         from .curator import Curator
         self.curator = Curator(settings, self)
 
@@ -342,12 +337,7 @@ class Hub:
         return out
 
     # -- ComfyUI inventory -----------------------------------------------------
-    def comfy_get(self, path: str, timeout: float = 10, ttl: float = COMFY_GET_TTL):
-        """GET a ComfyUI JSON path, cached per path for `ttl` seconds (0 = always fetch)."""
-        with self._comfy_cache_lock:
-            hit = self._comfy_cache.get(path)
-        if hit and ttl > 0 and time.monotonic() - hit[0] < ttl:
-            return hit[1]
+    def comfy_get(self, path: str, timeout: float = 10):
         u = urlparse(self.s.get("comfy_url"))
         conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
         try:
@@ -356,12 +346,9 @@ class Hub:
             data = resp.read()
             if resp.status != 200:
                 raise RuntimeError(f"ComfyUI {path} returned HTTP {resp.status}")
-            out = json.loads(data or b"null")
+            return json.loads(data or b"null")
         finally:
             conn.close()
-        with self._comfy_cache_lock:
-            self._comfy_cache[path] = (time.monotonic(), out)
-        return out
 
     def inventory(self, refresh: bool = False) -> dict[str, list[str]] | None:
         """{folder: [file, ...]} from ComfyUI, cached for INVENTORY_TTL seconds."""
@@ -369,15 +356,14 @@ class Hub:
             fresh = self._inv is not None and time.monotonic() - self._inv_at < INVENTORY_TTL
             if fresh and not refresh:
                 return self._inv
-        ttl = 0.0 if refresh else COMFY_GET_TTL  # a refresh must see files that moved
         try:
-            folders = self.comfy_get("/models", ttl=ttl)
+            folders = self.comfy_get("/models")
             skip = self.ignored()
             inv: dict[str, list[str]] = {}
             for folder in folders or []:
                 if not isinstance(folder, str) or folder in SKIP_FOLDERS:
                     continue
-                files = self.comfy_get("/models/" + quote(folder), ttl=ttl)
+                files = self.comfy_get("/models/" + quote(folder))
                 kept = sorted(str(f) for f in files or [] if self._keep(folder, str(f), skip))
                 if kept:
                     inv[folder] = kept

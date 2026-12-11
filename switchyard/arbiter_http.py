@@ -6,6 +6,7 @@ talks to an `Arbiter` through its public-ish methods; it owns no GPU state.
 """
 from __future__ import annotations
 
+import json
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -26,7 +27,6 @@ def _health_view(h: dict) -> dict:
 
 def strip_images(body: bytes | None) -> tuple[bytes | None, int]:
     """Replace image parts in a chat request with a text note (for text-only engines)."""
-    import json
     if not body:
         return body, 0
     try:

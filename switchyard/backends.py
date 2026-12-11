@@ -27,35 +27,11 @@ def _ok(status_raw, what: str) -> None:
         raise RuntimeError(f"{what} -> HTTP {status}: {raw[:300]!r}")
 
 
-# The health monitor probes every backend on a fixed interval; without a TTL each
-# probe opens a fresh HTTP connection and pays a full round trip, even when the
-# caller only wants the current answer. gpu.py caches readings the same way.
-TTL_SEC = 1.0
-
-
-class _Ttl:
-    """One-slot TTL cache: returns the cached value while it is fresh, else calls fn."""
-
-    def __init__(self, ttl_sec: float = TTL_SEC):
-        self.ttl_sec = ttl_sec
-        self._at = 0.0
-        self._val = None
-
-    def get(self, fn):
-        now = time.monotonic()
-        if self.ttl_sec > 0 and now - self._at < self.ttl_sec:
-            return self._val
-        self._val = fn()
-        self._at = time.monotonic()
-        return self._val
-
-
 class VllmBackend:
     """One vLLM OpenAI server with sleep mode (`VLLM_SERVER_DEV_MODE=1`)."""
 
-    def __init__(self, host: str, port: int, ttl_sec: float = TTL_SEC):
+    def __init__(self, host: str, port: int):
         self.host, self.port = host, port
-        self.ttl = _Ttl(ttl_sec)
 
     def _simple(self, method, path, body=None, timeout=600.0) -> tuple[int, bytes]:
         headers = {"Content-Type": "application/json"} if body is not None else None
@@ -82,9 +58,6 @@ class VllmBackend:
             return "unreachable", str(e)
 
     def is_sleeping(self) -> bool | None:
-        return self.ttl.get(self._is_sleeping)
-
-    def _is_sleeping(self) -> bool | None:
         try:
             status, raw = self._simple("GET", "/is_sleeping", timeout=10)
             if status != 200:
@@ -105,12 +78,10 @@ class VllmBackend:
             self._simple("POST", "/reset_prefix_cache", timeout=60)
         else:
             _ok(self._simple("POST", "/wake_up"), "wake_up")
-        self.ttl = _Ttl(self.ttl.ttl_sec)  # occupancy changed; drop cached probes
 
     def sleep(self, level: int = 2) -> None:
         """Unload / enter vLLM sleep mode."""
         _ok(self._simple("POST", f"/sleep?level={level}", timeout=300), "sleep")
-        self.ttl = _Ttl(self.ttl.ttl_sec)
 
     def estimate_vram(self) -> int | None:
         return None  # vLLM does not report a footprint; the budget layer estimates
@@ -119,20 +90,19 @@ class VllmBackend:
 class ComfyBackend:
     """ComfyUI occupant: models load on the next prompt; unload is POST /free."""
 
-    def __init__(self, settings, ttl_sec: float = TTL_SEC):
+    def __init__(self, settings):
         self.s = settings
-        self.ttl = _Ttl(ttl_sec)
 
     def url(self) -> str:
         return self.s.get("comfy_url").rstrip("/")
 
-    def _get(self, path: str, timeout: float = 5):
-        with urllib.request.urlopen(f"{self.url()}{path}", timeout=timeout) as r:
+    def _get(self, path: str):
+        with urllib.request.urlopen(f"{self.url()}{path}", timeout=5) as r:
             return json.load(r)
 
     def health(self) -> bool | None:
         try:
-            self.ttl.get(lambda: self._get("/queue"))
+            self._get("/queue")
             return True
         except Exception:
             return None
@@ -155,7 +125,6 @@ class ComfyBackend:
 
     def sleep(self, level: int = 2) -> None:  # noqa: ARG002
         self.unload(0)
-        self.ttl = _Ttl(self.ttl.ttl_sec)
 
     def estimate_vram(self) -> int | None:
         _, snap = self.vram()

@@ -306,23 +306,17 @@ class CuratorTest(unittest.TestCase):
         self.assertFalse((auto / "auto-realesrgan-x4plus.md").exists())
         self.assertFalse((self.root / "workflows" / "auto-realesrgan-x4plus").exists())
 
-    def test_inventory_cache_is_ttl_fresh(self):
-        """comfy_get caches for COMFY_GET_TTL; inventory(refresh=True) re-reads it."""
-        inv = self.hub.inventory(refresh=True)
-        self.assertIn("upscale_models", inv)
-        INVENTORY["upscale_models"] = []
+    def test_parallel_files_with_the_same_stem_get_their_own_guide(self):
+        INVENTORY["loras"] = [*INVENTORY["loras"], "a/twin.safetensors", "b/twin.safetensors"]
         try:
-            self.assertEqual(self.hub.inventory(), inv)          # cached: stale on purpose
-            fresh = self.hub.inventory(refresh=True)
-            self.assertNotIn("upscale_models", fresh)            # refresh sees the change
+            rep = self.cur.run(limit=0)
         finally:
-            INVENTORY["upscale_models"] = ["RealESRGAN_x4plus.safetensors"]
-            self.hub._inv_at = 0.0
-        self.assertIsNotNone(self.hub.inventory())  # re-reads from the fake ComfyUI
-
-
-if __name__ == "__main__":
-    unittest.main()
+            INVENTORY["loras"] = INVENTORY["loras"][:-2]
+        twins = [s for s in rep["written"] if s.startswith("auto-twin")]
+        self.assertEqual(rep["errors"], {})
+        self.assertEqual(len(set(twins)), 2)
+        for slug in twins:
+            self.assertTrue((self.root / "models" / "auto" / f"{slug}.md").exists())
 
     def test_no_llm_fallback_and_limit(self):
         self.s.override({"curator_llm_url": "off"})

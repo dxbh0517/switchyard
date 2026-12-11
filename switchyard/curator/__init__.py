@@ -173,7 +173,7 @@ class Curator:
 
     def _comfy_idle(self) -> bool:
         try:
-            q = self.hub.comfy_get("/queue", timeout=5, ttl=0) or {}
+            q = self.hub.comfy_get("/queue", timeout=5) or {}
             return not q.get("queue_running") and not q.get("queue_pending")
         except Exception:
             return False
@@ -260,33 +260,31 @@ class Curator:
 
         report = {"at": _now(), "written": [], "kept": [], "errors": {}, "removed": [], "deferred": len(skipped),
                   "llm": bool(llm), "online": online, "dry_run": dry_run}
-        # Files are curated independently (each gets its own research cache slot), so run
-        # them with bounded concurrency: online lookups and LLM writes are I/O-bound and
-        # sequential runs were the slow part of a first pass.
+        # Online lookups and LLM writes are I/O-bound, so files are curated with bounded
+        # concurrency. Slugs are handed out first: two files with the same stem must not
+        # both claim one guide path.
         workers = max(1, int(self.get("curator_concurrency")))
-        results: dict[str, tuple[str, dict]] = {}
-        lock = threading.Lock()
+        slugs: dict[str, str] = {}
+        taken = {e.get("slug") for e in files.values()}
+        for item in targets:
+            slugs[item] = self._slug(item, (files.get(item) or {}).get("slug"), taken)
+            taken.add(slugs[item])
 
         def one(i_item):
             i, item = i_item
-            with lock:
-                self._progress = f"{i}/{len(targets)} {item}"
+            self._progress = f"{i}/{len(targets)} {item}"
             log(C, f"curating {item} ({i}/{len(targets)})")
             try:
                 entry = self._curate(item, inv, hand, saved, info, files.get(item) or {}, llm, online, force,
-                                     taken={e.get("slug") for k, e in files.items() if k != item}, dry_run=dry_run)
-                return i, item, entry, None
+                                     slug=slugs[item], dry_run=dry_run)
+                return item, entry, None
             except Exception as e:  # one bad file must not stop the run
                 log(C, f"{item}: {e}", "warn")
-                return i, item, None, str(e)
+                return item, None, str(e)
 
-        done = list(enumerate(targets, 1))
-        if workers == 1 or len(done) <= 1:
-            gathered = [one(x) for x in done]
-        else:
-            with ThreadPoolExecutor(max_workers=min(workers, len(done))) as pool:
-                gathered = list(pool.map(one, done))
-        for _, item, entry, err in sorted(gathered):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            gathered = list(pool.map(one, enumerate(targets, 1)))
+        for item, entry, err in gathered:
             if err is not None:
                 report["errors"][item] = err
                 files[item] = {**(files.get(item) or {}), "error": err, "at": _now()}
@@ -375,7 +373,7 @@ class Curator:
         return out
 
     # -- one file ------------------------------------------------------------------------
-    def _curate(self, item, inv, hand, saved, info, prev, llm, online, force, taken, dry_run=False) -> dict:
+    def _curate(self, item, inv, hand, saved, info, prev, llm, online, force, slug, dry_run=False) -> dict:
         folder, _, name = item.partition("/")
         kind = kind_of(item)
         cache = dict(prev.get("research") or {}) if not force else {}
@@ -475,7 +473,6 @@ class Curator:
             summary, tags, body = writer.fallback(facts)
             by = "facts only (no LLM)"
 
-        slug = self._slug(item, prev.get("slug"), taken)
         md = self._render(item, slug, kind, title, summary, tags, body, fam, base_items, base_guide, trigger,
                           facts, direct, related, good, dropped, civ, hf, by, cache["meta"])
         entry = {"slug": slug, "kind": kind, "family": fam.id if fam else "", "title": title,

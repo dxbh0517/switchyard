@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark the arbiter hot paths: decision latency, HTTP proxy latency, cache effects.
+"""Benchmark the arbiter hot paths: decision latency, HTTP proxy latency, curator runs.
 
 Stdlib only, like the rest of switchyard. Spin up fake engines/ComfyUI in-process,
 then measure:
@@ -7,8 +7,7 @@ then measure:
   decision   arbiter.engine_enter/exit bookkeeping (no backend HTTP)
   http       end-to-end GET /v1/models through the arbiter's proxy handler
              (proxy overhead = proxied time minus fake-backend time)
-  cache      backend health probes with a live backend: the second pass should be
-             near-free when the backends cache their probes (TTL caching)
+  curator    a full 8-file curator run, sequential vs 4 workers
 
 Usage: python3 scripts/bench.py [--runs N] [--json out.json]
 
@@ -29,9 +28,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-_ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
-if not (_ROOT / "switchyard").is_dir():  # running from a copy elsewhere
-    _ROOT = __import__("pathlib").Path("/home/emul/.t3/worktrees/switchyard/t3-669326ad-a6894ae56a3cc6b9")
+_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
 sys.path.insert(0, str(_ROOT / "tests"))
 
@@ -87,10 +84,6 @@ def timed(fn, n: int) -> dict:
 
 def curator_bench(workdir: str) -> dict:
     """Time a full curator run (8 files) at concurrency 1 and 4."""
-    import sys as _sys
-    tests = str(_ROOT / "tests")
-    if tests not in _sys.path:
-        _sys.path.insert(0, tests)
     import test_curator as tc
     from switchyard.curator import Curator
     from switchyard.hub import Hub
@@ -185,16 +178,6 @@ def main() -> int:
 
         results["http_direct"] = timed(direct, args.runs)
 
-        # ---------------------------------------------------- backend probes
-        # probe_health hits the backend every time; is_sleeping is TTL-cached, so
-        # repeated calls within the TTL should be near-free.
-        results["probe_cold"] = timed(lambda: arb.probe_engine_health("a"), 20)
-        results["probe_warm"] = timed(lambda: arb.probe_engine_health("a"), 20)
-        backend = arb.ctl["a"]
-        results["sleep_probe_cold"] = timed(lambda: backend.is_sleeping(), 50)
-        results["sleep_probe_cached"] = timed(lambda: backend.is_sleeping(), 50)
-        results["sleep_probe_uncached"] = timed(
-            lambda: backend.__class__(backend.host, backend.port, ttl_sec=0).is_sleeping(), 50)
 
         # ---------------------------------------------------- curator run
         # Same guide run at concurrency 1 vs 4 against a fake ComfyUI + LLM that
@@ -210,8 +193,7 @@ def main() -> int:
         tmp.cleanup()
 
     print(f"{'metric':<24}{'runs':>6}{'mean ms':>10}{'p50 ms':>10}{'p95 ms':>10}")
-    for name in ("decision", "http_proxy", "http_direct", "probe_cold", "probe_warm",
-                 "sleep_probe_cold", "sleep_probe_cached", "sleep_probe_uncached"):
+    for name in ("decision", "http_proxy", "http_direct"):
         r = results[name]
         print(f"{name:<24}{r['runs']:>6}{r['mean_ms']:>10}{r['p50_ms']:>10}{r['p95_ms']:>10}")
     cur = results["curator"]

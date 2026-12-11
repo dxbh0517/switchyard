@@ -40,6 +40,7 @@ stays here.
 """
 from __future__ import annotations
 
+import http.client
 import threading
 import time
 import uuid
@@ -201,7 +202,6 @@ class Arbiter:
 
     def backend(self, engine, method, path, body=None, headers=None, timeout=600.0):
         """Open a connection to an engine's backend; returns (conn, response)."""
-        import http.client
         cfg = self.engines[engine]
         conn = http.client.HTTPConnection(cfg["host"], cfg["port"], timeout=timeout)
         try:
