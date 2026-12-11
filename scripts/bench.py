@@ -7,7 +7,7 @@ then measure:
   decision   arbiter.engine_enter/exit bookkeeping (no backend HTTP)
   http       end-to-end GET /v1/models through the arbiter's proxy handler
              (proxy overhead = proxied time minus fake-backend time)
-  curator    a full 8-file curator run, sequential vs 4 workers
+  curator    a full 5-file curator run, sequential vs 4 workers
 
 Usage: python3 scripts/bench.py [--runs N] [--json out.json]
 
@@ -83,7 +83,7 @@ def timed(fn, n: int) -> dict:
 
 
 def curator_bench(workdir: str) -> dict:
-    """Time a full curator run (8 files) at concurrency 1 and 4."""
+    """Time a full curator run (5 files) at concurrency 1 and 4."""
     import test_curator as tc
     from switchyard.curator import Curator
     from switchyard.hub import Hub
@@ -112,7 +112,7 @@ def curator_bench(workdir: str) -> dict:
                 hub._inv, hub._inv_at = None, 0.0  # the fake server can drop a keep-alive conn
                 t0 = time.perf_counter()
                 try:
-                    rep = hub.curator.run(limit=0)
+                    rep = hub.curator.run(limit=0, force=True)
                     break
                 except RuntimeError as e:
                     if attempt == 2 or "inventory" not in str(e):
@@ -197,7 +197,7 @@ def main() -> int:
         r = results[name]
         print(f"{name:<24}{r['runs']:>6}{r['mean_ms']:>10}{r['p50_ms']:>10}{r['p95_ms']:>10}")
     cur = results["curator"]
-    print(f"\ncurator run (8 files, fake LLM + ComfyUI): sequential {cur['sequential_s']}s, "
+    print(f"\ncurator run (5 files, fake LLM + ComfyUI): sequential {cur['sequential_s']}s, "
           f"parallel(x{cur['workers']}) {cur['parallel_s']}s -> {cur['speedup']}x")
     if args.json:
         with open(args.json, "w") as f:
