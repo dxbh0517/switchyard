@@ -49,10 +49,15 @@ def strip_images(body: bytes | None) -> tuple[bytes | None, int]:
 
 
 def health_monitor(arb) -> None:
-    """Probe engines and ComfyUI. HTTP runs outside `arb.cond`."""
+    """Probe engines and ComfyUI. HTTP runs outside `arb.cond`.
+
+    After recording health, ask for an external restart when an engine is stuck
+    or has failed enough consecutive probes (ENGINE_RESTART_CMD / COMFY_RESTART_CMD).
+    """
     while True:
         results = {e: arb.probe_engine_health(e) for e in arb.engines}
         comfy = arb.probe_comfy_health()
+        to_restart: list[tuple[str, str, int, bool]] = []
         with arb.cond:
             for e, (status, err) in results.items():
                 if status != "healthy" and e in arb.waking:
@@ -61,8 +66,24 @@ def health_monitor(arb) -> None:
                 if (arb.unavailable(e) and arb.state["owner"] == e
                         and arb.state["inflight"][e] == 0):
                     arb._release_owner(e)
+                h = arb.health[e]
+                stuck = e in arb.stuck
+                if stuck or arb.unavailable(e):
+                    to_restart.append((e, h.get("last_error") or status,
+                                       h["consecutive_failures"], stuck))
             arb._record_health(arb.comfy_health, "ComfyUI", *comfy)
+            ch = arb.comfy_health
+            # ComfyUI can look unreachable while merely busy; require ~2 minutes down.
+            interval = max(0.1, float(arb.s.get("health_interval_sec")))
+            comfy_need = max(int(arb.s.get("restart_after_failures")), int(120 / interval))
+            if (ch["status"] in ("unhealthy", "unreachable") and ch.get("seen_up")
+                    and ch["consecutive_failures"] >= comfy_need
+                    and arb.state["comfy_active"] == 0):
+                to_restart.append(("comfy", ch.get("last_error") or ch["status"],
+                                   ch["consecutive_failures"], False))
             arb.cond.notify_all()
+        for name, why, failures, stuck in to_restart:
+            arb._request_restart(name, why, consecutive_failures=failures, stuck=stuck)
         time.sleep(arb.s.get("health_interval_sec"))
 
 
@@ -77,7 +98,12 @@ def make_handler(arb, engine: str):
             if p == "/gpu/status":
                 self.send_json(200, arb.status())
             elif p == "/gpu/acquire" and self.command == "POST":
-                arb.comfy_acquire()
+                try:
+                    arb.comfy_acquire()
+                except Exception as e:
+                    log(C, f"ComfyUI acquire refused: {e}", "error")
+                    self.send_json(503, {"error": str(e)})
+                    return True
                 self.send_json(200, {"owner": "comfy"})
             elif p == "/gpu/release" and self.command == "POST":
                 arb.comfy_release()

@@ -296,7 +296,7 @@ function renderStatus(s){
     const cchip = ch.status && ch.status !== "unknown" ? ` <span class="chip ${esc(ch.status)}">${esc(ch.status)}</span>` : "";
     html += `<div class="lane">
       <div><div class="lane-name">ComfyUI <span class="chip ${cstate}">${cstate === "owner" ? "holds GPU" : cstate}</span>${cchip}</div><div class="lane-sub">image &amp; video jobs${ch.last_error ? ` · ${esc(ch.last_error)}` : ""}</div></div>
-      <div class="stats">${stat("running", n(q.running))}${stat("queued", n(q.pending))}${stat("claims", a.comfy_active)}</div>
+      <div class="stats">${stat("running", n(q.running))}${stat("queued", n(q.pending))}${stat("claims", a.comfy_active)}${a.comfy_parked?stat("parked", n(a.comfy_parked)):""}${a.comfy_waiting?stat("waiting", n(a.comfy_waiting)):""}</div>
       <div class="acts"><button data-a="comfy_unload" ${a.comfy_active?"disabled":""} title="Drop ComfyUI's models from VRAM">Unload</button><button data-a="comfy_release" ${a.comfy_active?"":"disabled"} title="Clear a stuck claim">Release</button></div>
     </div>`;
     $("#lanes").innerHTML = html;
@@ -377,14 +377,16 @@ function renderFields(){
       last = f.section;
       html += `<div class="sec-h">${esc((schema.sections||{})[f.section] || f.section)}</div>`;
     }
-    const v = val(f.key), dirty = f.key in draft ? "dirty" : "";
+    const v = val(f.key), dirty = f.key in draft ? "dirty" : "", locked = !!f.locked;
     let input;
-    if(f.type === "bool") input = `<label class="switch"><input type="checkbox" data-k="${f.key}" ${v?"checked":""}><span></span></label>`;
+    if(locked) input = `<input type="text" disabled value="${esc(v)}" title="Set via environment only">`;
+    else if(f.type === "bool") input = `<label class="switch"><input type="checkbox" data-k="${f.key}" ${v?"checked":""}><span></span></label>`;
     else if(f.type === "choice") input = `<div class="seg">${f.choices.map(c=>`<button data-k="${f.key}" data-v="${c}" class="${c==v?"on":""}">${c}</button>`).join("")}</div>`;
     else if(f.type === "engines") input = enginesTable(f.key, v);
     else if((schema.secrets_set || []).includes(f.key) || f.key === "dashboard_token") input = `<input class="${dirty}" type="password" autocomplete="new-password" placeholder="${(schema.secrets_set||[]).includes(f.key) ? "set (hidden)" : "not set"}" data-k="${f.key}" value="${esc(v)}">`;
     else input = `<input class="${dirty}" type="${f.type==="str"?"text":"number"}" ${f.type==="float"?'step="any"':""} ${f.min!=null?`min="${f.min}"`:""} ${f.max!=null?`max="${f.max}"`:""} data-k="${f.key}" value="${esc(v)}">`;
-    html += `<div class="f"><div><label>${esc(f.label)} <span class="tag ${f.live?"live":""}">${f.live?"live":"restart"}</span></label>${f.help?`<div class="help">${esc(f.help)}</div>`:""}</div><div>${input}</div></div>`;
+    const tag = locked ? "env" : (f.live ? "live" : "restart");
+    html += `<div class="f"><div><label>${esc(f.label)} <span class="tag ${f.live&&!locked?"live":""}">${tag}</span></label>${f.help?`<div class="help">${esc(f.help)}</div>`:""}</div><div>${input}</div></div>`;
   }
   $("#fields").innerHTML = html;
 }

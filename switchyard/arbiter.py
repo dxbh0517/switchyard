@@ -31,6 +31,10 @@ across the network.
             holding the arbiter lock. Failed wakes retry with exponential backoff; an
             engine that stays down is marked unhealthy, ownership is released, and
             requests fail fast with HTTP 503 until a later probe recovers it.
+            When ENGINE_RESTART_CMD / COMFY_RESTART_CMD are set, a stuck or repeatedly
+            unreachable backend is restarted via that shell command (with backoff).
+            A sleep that fails during a switch aborts the switch instead of waking
+            another occupant into an OOM.
 
 GET /gpu/status on any engine port returns the state as JSON. Responses are streamed.
 
@@ -54,6 +58,7 @@ from .estimate import estimate_from_engine
 from .events import Counters, log
 from .gpu import GpuProbe
 from .httputil import Server
+from .restart import RestartController
 from .arbiter_http import _health_view, strip_images  # noqa: F401  (re-exported for tests/plugins)
 
 C = "arbiter"
@@ -85,6 +90,14 @@ class EngineUnavailable(RuntimeError):
         super().__init__(msg)
 
 
+class SwitchAborted(RuntimeError):
+    """The switch cannot proceed safely. Request gets 503; the target is NOT marked unhealthy."""
+
+    def __init__(self, msg: str, culprit: str | None = None):
+        super().__init__(msg)
+        self.culprit = culprit
+
+
 def _blank_health() -> dict:
     return {"status": "unknown", "last_error": None, "consecutive_failures": 0,
             "checked_at": None, "seen_up": False}
@@ -113,6 +126,10 @@ class Arbiter:
             "loading_until": {e: 0.0 for e in names},
             "load_gen": {e: 0 for e in names},              # bumped by each loading claim
             "comfy_waiting": 0,                             # prompts blocked inside comfy_acquire
+            # Prompts blocked on a training lease before they increment comfy_active /
+            # comfy_waiting. Separate from comfy_waiting: _yield_to_comfy and restart
+            # load arithmetic treat waiting as almost-running.
+            "comfy_parked": 0,
             "switching": None,                              # engine name | "comfy" | None
             "evicting": set(),                              # engines being slept
             "training": None,                               # trainer lease, see training_begin
@@ -122,6 +139,8 @@ class Arbiter:
         self.comfy_health = _blank_health()
         self.waking: set[str] = set()                       # skip failed probes during a wake
         self.stuck: dict[str, str] = {}                     # engine -> why it holds VRAM it can't free
+        self.corrupted: set[str] = set()                    # failed wake left process unrecoverable
+        self._loading_from_restart: set[str] = set()        # claims set by auto-restart (not renewals)
         self.measured_mb: dict = {}                         # engine -> MiB observed after a wake
         self.probe = GpuProbe(settings)
         self.gpu: dict = {"free_mb": None, "used_mb": None, "total_mb": None,
@@ -132,6 +151,7 @@ class Arbiter:
         self.ram: dict = {"total_mb": None, "available_mb": None}  # host RAM, refreshed by ram_guard
         self.psi: dict | None = None                        # memory pressure (PSI), Linux only
         self.ram_low_since: float | None = None
+        self.restarts = RestartController(settings)
 
     def make_handler(self, engine: str):
         from .arbiter_http import make_handler
@@ -222,6 +242,13 @@ class Arbiter:
 
     def unavailable(self, engine: str) -> dict | None:
         """Health snapshot if this engine must not receive traffic, else None."""
+        if engine in self.stuck:
+            # Refuse new work while stuck/corrupted so soft-recover /restart cannot
+            # race an admitted request (and so queued clients fail fast with 503).
+            h = self.health[engine]
+            return {"status": "unhealthy", "last_error": self.stuck[engine],
+                    "consecutive_failures": h.get("consecutive_failures", 0),
+                    "checked_at": h.get("checked_at"), "seen_up": h.get("seen_up", False)}
         h = self.health[engine]
         if h["status"] == "unhealthy":
             return h
@@ -260,8 +287,19 @@ class Arbiter:
             return "unhealthy", self.stuck[engine]
         return self.ctl[engine].probe_health(self.s.get("health_timeout_sec"))
 
+    def _is_corrupted(self, engine: str) -> bool:
+        """True when a failed wake left vLLM in a state /sleep and /health cannot heal."""
+        return engine in self.corrupted
+
     def _retry_stuck(self, engine: str) -> bool:
-        """Try to sleep a stuck engine again; True once it worked (e.g. after a restart)."""
+        """Try to sleep a stuck engine again; True once it worked (e.g. after a restart).
+
+        A corrupted wake (OOM mid /wake_up) must NOT be cleared by a 200 from /sleep:
+        vLLM can report already-sleeping while weights stay mapped. Only a process
+        restart (cold start) clears that; see `_clear_stuck_after_restart`.
+        """
+        if self._is_corrupted(engine):
+            return False
         try:
             self.ctl[engine].sleep(self.state["sleep_level"][engine])
         except Exception:
@@ -270,6 +308,15 @@ class Arbiter:
         self.sleeping[engine] = True
         log(C, f"{engine} is asleep again; its VRAM is free")
         return True
+
+    def _clear_stuck_after_restart(self, engine: str) -> None:
+        """Clear stuck/corrupted only after the backend process is known to be new.
+
+        Does not touch `sleeping` — `_backend_up` / `is_sleeping` already wrote the
+        real value; wiping it to None would skip parking in `on_backend_ready`.
+        """
+        self.stuck.pop(engine, None)
+        self.corrupted.discard(engine)
 
     def probe_comfy_health(self) -> tuple[str, str | None]:
         """GET ComfyUI /system_stats. Callers must not hold `self.cond`."""
@@ -317,7 +364,12 @@ class Arbiter:
     def wake(self, engine: str) -> None:
         if engine in self.stuck and not self._retry_stuck(engine):
             raise RuntimeError(self.stuck[engine])
-        if self.sleeping[engine]:
+        # Re-probe when occupancy is unknown so a first-boot race does not call
+        # /wake_up on a dead port and mis-mark the engine corrupted.
+        if self.sleeping[engine] is None:
+            self.is_sleeping(engine)
+        # None (unknown) must not be treated as already awake — that skips /wake_up.
+        if self.sleeping[engine] is not False:
             level = self.state["sleep_level"][engine]
             log(C, f"waking {engine} (from level {level})")
             t, vram_b, ram_b = time.time(), self.vram_used_mb(), analytics.ram_used_mb()
@@ -339,30 +391,49 @@ class Arbiter:
         with self.cond:
             self._record_health(self.health[engine], engine, "healthy", None)
 
+    @staticmethod
+    def _is_connection_refused(err: BaseException) -> bool:
+        msg = str(err).lower()
+        return "connection refused" in msg or "errno 111" in msg
+
     def _undo_partial_wake(self, engine: str, level: int, err: Exception) -> None:
-        """Put an engine whose wake failed part-way back to sleep.
+        """After a failed wake, mark the engine corrupted and try /sleep.
 
         A level-2 wake maps the weights first, then reloads them, then maps the KV
-        cache. If a later step fails (e.g. reload_weights OOMs), vLLM still reports
-        is_sleeping=true but holds the full weight allocation, and nothing would ever
-        free it: sleep() skips engines already marked asleep. vLLM's /sleep only
-        releases allocations that are still mapped, so calling it here is safe.
+        cache. If any step fails, vLLM can still report is_sleeping=true and /sleep
+        can return 200 while weights stay mapped ("Executor is already sleeping").
+        The next /wake_up may then "succeed" in milliseconds with an empty KV cache
+        and the next request dies with an illegal memory access. So we mark the
+        engine corrupted: only a process restart clears it, not /health or /sleep.
+
+        Connection refused means there is no process to corrupt — request a restart
+        without the corruption flag.
         """
+        if self._is_connection_refused(err):
+            log(C, f"wake {engine} failed: backend unreachable ({err}); "
+                   f"not marking corrupted", "warn")
+            self.sleeping[engine] = None
+            self._request_restart(engine, "unreachable during wake", stuck=True)
+            return
         log(C, f"wake {engine} failed part-way ({err}); putting it back to sleep", "warn")
         t, vram_b, ram_b = time.time(), self.vram_used_mb(), analytics.ram_used_mb()
+        sleep_err = None
         try:
             self.ctl[engine].sleep(level)
+            self._emit("sleep", engine, t0=t, vram_before=vram_b, ram_before=ram_b,
+                       details={"level": level, "reason": "failed wake"})
         except Exception as e:
-            # vLLM's in-place reload_weights leaves layers on the meta device when it
-            # fails, after which /sleep fails too: only restarting the engine frees it.
-            self.stuck[engine] = (f"{engine} is holding VRAM after a failed wake and cannot be "
-                                  f"put back to sleep ({e}); restart the engine to free it")
-            log(C, self.stuck[engine], "error")
+            sleep_err = e
             self._emit("error", engine, t0=t, vram_before=vram_b, ram_before=ram_b,
                        details={"op": "undo_wake", "level": level, "error": str(e)})
-            return
-        self._emit("sleep", engine, t0=t, vram_before=vram_b, ram_before=ram_b,
-                   details={"level": level, "reason": "failed wake"})
+        # Corrupt even when /sleep returned 200 — weights may still be mapped.
+        detail = f" and /sleep failed ({sleep_err})" if sleep_err else ""
+        self.corrupted.add(engine)
+        self.stuck[engine] = (f"{engine} is corrupted after a failed wake{detail}; "
+                              f"restart the engine to free it")
+        self.sleeping[engine] = True  # best-effort; VRAM may still be held
+        log(C, self.stuck[engine], "error")
+        self._request_restart(engine, "corrupted after failed wake", stuck=True)
 
     def sleep(self, engine: str, reason: str) -> None:
         if self.sleeping[engine] is False:
@@ -397,60 +468,342 @@ class Arbiter:
             "warn")
         return 2
 
-    def _sleep_list(self, engines: list[str], reason: str) -> None:
+    def _sleep_list(self, engines: list[str], reason: str, *, strict: bool = False) -> list[str]:
+        """Sleep each engine with retries. Returns names that failed (still holding VRAM).
+
+        When `strict` is True, raises SwitchAborted if any engine stays awake so the
+        caller does not wake another occupant into contested VRAM.
+        """
+        attempts = int(self.s.get("sleep_attempts"))
+        base = float(self.s.get("sleep_backoff_sec"))
+        failed = []
         for e in engines:
+            delay, err = base, None
+            for i in range(attempts):
+                try:
+                    self.sleep(e, reason)
+                    err = None
+                    break
+                except Exception as ex:
+                    err = ex
+                    log(C, f"sleep {e} failed (attempt {i + 1}/{attempts}): {ex}", "error")
+                    if i + 1 < attempts:
+                        time.sleep(delay)
+                        delay *= 2
+            if err is not None:
+                # The HTTP call failed; re-check in case the engine did sleep anyway.
+                if self.is_sleeping(e) is True:
+                    continue
+                self.stuck[e] = (f"{e} could not sleep ({err}); restart the engine to free it")
+                failed.append(e)
+                self._request_restart(e, f"sleep failed ({reason})", stuck=True)
+        if failed and strict:
+            raise SwitchAborted(
+                f"could not sleep {', '.join(failed)}; aborting switch to avoid OOM",
+                culprit=failed[0])
+        return failed
+
+    def _soft_recover(self, name: str) -> bool:
+        """Try to free/heal a backend without an external restart. True if healthy again.
+
+        Corrupted wakes cannot be soft-healed — /health and /sleep lie after a partial
+        /wake_up failure.
+        """
+        if name == "comfy":
             try:
-                self.sleep(e, reason)
-            except Exception as ex:
-                log(C, f"sleep {e} failed: {ex}", "error")
+                self.comfy_unload(0)
+            except Exception as e:
+                log(C, f"soft recover ComfyUI unload failed: {e}", "warn")
+            status, _ = self.probe_comfy_health()
+            if status == "healthy":
+                with self.cond:
+                    self._record_health(self.comfy_health, "ComfyUI", "healthy", None)
+                    if self.state["comfy_active"] and self.comfy_running() is False:
+                        self.state["comfy_active"] = 0
+                    self.cond.notify_all()
+                return True
+            return False
+        if name not in self.engines:
+            return False
+        if self._is_corrupted(name):
+            return False
+        if name in self.stuck and self._retry_stuck(name):
+            return True
+        sleeping = self.is_sleeping(name)
+        if sleeping is False:
+            with self.cond:
+                idle = (self.state["inflight"][name] == 0 and self.state["owner"] != name
+                        and not self.state["switching"])
+            if idle:
+                try:
+                    self.sleep(name, "recovery")
+                except Exception as e:
+                    log(C, f"soft recover sleep {name}: {e}", "warn")
+        status, err = self.probe_engine_health(name)
+        if status == "healthy" and name not in self.stuck:
+            with self.cond:
+                self._record_health(self.health[name], name, "healthy", None)
+                if self.state["owner"] == name and self.state["inflight"][name] == 0:
+                    self._release_owner(name)
+                self.cond.notify_all()
+            return True
+        return False
+
+    def _request_restart(self, name: str, reason: str, *, stuck: bool = False,
+                         consecutive_failures: int = 0) -> None:
+        """Soft-recover first; then ask RestartController. Runs off-thread."""
+        backend = None
+        if name in self.engines:
+            backend = self.engines[name].get("backend")
+            # An active loading claim means a cold start / prior restart is in flight.
+            # Do not fire another restart into that window (qwen4 cold starts are 80–110s).
+            with self.cond:
+                if time.time() < self.state["loading_until"][name]:
+                    return
+        if not self.restarts.should_restart(
+                name, consecutive_failures=consecutive_failures, stuck=stuck,
+                backend=backend):
+            return
+        # Never kill ComfyUI while a prompt is claimed or the queue is active.
+        if name == "comfy":
+            with self.cond:
+                busy = self.state["comfy_active"] > 0
+            if busy or self.comfy_running() is True:
+                log(C, "skip ComfyUI restart: a prompt is active", "warn")
+                return
+        # Engines: skip health-driven restarts while the engine still has in-flight
+        # work or ComfyUI owns the card. Stuck/corruption restarts often fire from
+        # inside an in-progress switch — do not block those on `switching`.
+        if name in self.engines and not stuck:
+            with self.cond:
+                busy = (self.state["inflight"].get(name, 0) > 0
+                        or self.state["comfy_active"] > 0)
+            if busy or self.comfy_running() is True:
+                log(C, f"skip restart of {name}: GPU is busy", "warn")
+                return
+
+        def run():
+            if self._soft_recover(name):
+                log(C, f"{name} recovered without a restart ({reason})")
+                analytics.record_restart(name, reason=reason,
+                                         details={"how": "soft", "stuck": stuck})
+                return
+            # Re-check loading claim: another thread may have started a restart.
+            # Snapshot load_gen before the restart command — the entrypoint may call
+            # /gpu/loading (and bump load_gen) before maybe_restart returns.
+            gen_before = None
+            if name in self.engines:
+                with self.cond:
+                    if time.time() < self.state["loading_until"][name]:
+                        return
+                    gen_before = self.state["load_gen"][name]
+            ok = self.restarts.maybe_restart(
+                name, reason, consecutive_failures=consecutive_failures, stuck=stuck,
+                backend=backend)
+            if not ok:
+                return
+            analytics.record_restart(name, reason=reason,
+                                     details={"how": "hard", "stuck": stuck,
+                                              "failures": consecutive_failures})
+            # Keep stuck until the new process is healthy. Bump load_gen so
+            # startup_watcher re-arms; do not hold `switching` (entrypoint needs
+            # /gpu/loading). Claim for loading_max_sec; only this gen may clear it.
+            # If load_gen already changed, the entrypoint claimed first — only attach
+            # the restart flag / extend the claim when we still own this generation.
+            if name in self.engines:
+                claim_sec = float(self.s.get("loading_max_sec"))
+                with self.cond:
+                    self.sleeping[name] = None
+                    if self.state["load_gen"][name] == gen_before:
+                        self.state["loading_until"][name] = time.time() + claim_sec
+                        self.state["load_gen"][name] += 1
+                        self._loading_from_restart.add(name)
+                    my_gen = self.state["load_gen"][name]
+                    if self.state["owner"] == name:
+                        self.state["owner"] = None
+                    self.cond.notify_all()
+                deadline = time.time() + claim_sec
+                while time.time() < deadline:
+                    if self._backend_up(name):
+                        with self.cond:
+                            self._clear_stuck_after_restart(name)
+                            if self.state["load_gen"][name] == my_gen:
+                                self.state["loading_until"][name] = 0.0
+                                self._loading_from_restart.discard(name)
+                            self.cond.notify_all()
+                        log(C, f"{name} is healthy after restart; stuck cleared")
+                        return
+                    time.sleep(2)
+                with self.cond:
+                    if self.state["load_gen"][name] == my_gen:
+                        self.state["loading_until"][name] = 0.0
+                        self._loading_from_restart.discard(name)
+                    self.cond.notify_all()
+                log(C, f"{name} did not come back after restart; leaving stuck set", "error")
+
+        threading.Thread(target=self._safe, args=(run, f"restart {name}"), daemon=True).start()
+
+    def _yield_to_comfy(self, engine: str, saved) -> None:
+        """Drop the switch reservation so a waiting ComfyUI prompt can run, then restore it."""
+        st = self.state
+        with self.cond:
+            st["switching"], st["evicting"] = None, set()
+            self.cond.notify_all()
+            log(C, f"{engine} wake yields to a waiting ComfyUI prompt")
+            while st["comfy_active"] or st["switching"] or st["training"]:
+                self.cond.wait(timeout=2)
+            st["switching"], st["evicting"] = saved
+            self.cond.notify_all()
+
+    def _comfy_blocks_wake(self) -> bool:
+        """True when a ComfyUI prompt is running or blocked in acquire, except when
+        only parked behind a trainer (nothing is executing on the GPU yet).
+
+        Safe under the single-worker assumption: ComfyUI runs one prompt at a time, so
+        a parked/waiting acquire means nothing else is executing on the GPU. Two Comfy
+        instances sharing one arbiter would break that.
+        """
+        with self.cond:
+            waiting = self.state["comfy_waiting"] > 0 or self.state["comfy_active"] > 0
+            # Parked = hook is in comfy_acquire but still behind a training lease, so
+            # it has not counted as active/waiting yet. /queue often still says
+            # "running"; treating that as a blocker deadlocks with the trainer.
+            if not waiting and self.state["comfy_parked"] > 0:
+                return False
+        return waiting or bool(self.comfy_running())
+
+    def _wait_for_vram(self, engine: str, need: float) -> None:
+        """Abort only when free VRAM stays below the engine's free_mb (hard need).
+
+        The desktop reserve is a soft target for unload, not a hard gate — warm wakes
+        are often a few hundred MiB short of free_mb+reserve and must still proceed.
+        """
+        free = self.gpu_free_mb()
+        if free is None:
+            log(C, f"waking {engine} with VRAM unknown", "warn")
+            return
+        if free >= need:
+            reserve = self.vram_reserve()
+            if reserve and free < need + reserve:
+                log(C, f"waking {engine} with {round(free)} MiB free "
+                       f"(need {need}, reserve {reserve}); proceeding", "warn")
+            return
+        deadline = time.time() + float(self.s.get("comfy_free_wait_sec"))
+        while free is not None and free < need and time.time() < deadline:
+            time.sleep(0.25)
+            free = self.gpu_free_mb()
+            if self._comfy_blocks_wake():
+                raise SwitchAborted(
+                    f"ComfyUI became active while waiting for {need} MiB free for {engine}",
+                    culprit="comfy")
+        if free is None or free >= need:
+            reserve = self.vram_reserve()
+            if free is not None and reserve and free < need + reserve:
+                log(C, f"waking {engine} with {round(free)} MiB free "
+                       f"(need {need}, reserve {reserve}); proceeding", "warn")
+            return
+        raise SwitchAborted(
+            f"only {round(free)} MiB free, {engine} needs {need}; not waking into OOM",
+            culprit=engine)
+
+    def _recompute_wake_plan(self, engine: str) -> tuple[list[str], bool, str]:
+        """Victims / unload_comfy / reason after yielding to ComfyUI (state may have changed).
+
+        Like `engine_enter`, drains in-flight requests on the new victims before the
+        caller sleeps them — otherwise a victim that won the GPU after Comfy released
+        can be slept mid-response.
+        """
+        st = self.state
+        with self.cond:
+            victims = self._victims_locked(engine)
+            prev = st["owner"]
+            unload_comfy = prev not in self.engines
+            reason = f"LRU for {engine}" if self.shared() else f"switching to {engine}"
+            st["evicting"] = set(victims)
+            self.cond.notify_all()
+            while any(st["inflight"][v] for v in victims):
+                self.cond.wait(timeout=2)
+            return victims, unload_comfy, reason
 
     def _apply_wake(self, engine: str, victims: list[str], reason: str, unload_comfy: bool) -> None:
         st = self.state
-        while self.comfy_running():
-            if st["comfy_waiting"]:
-                # ComfyUI's running prompt is blocked in comfy_acquire on this switch,
-                # and its worker can't /free models until that prompt runs. Waiting here
-                # deadlocks both; waking anyway OOMs on ComfyUI's resident models. So
-                # yield: hand the reservation back, let the prompt run and release,
-                # then take the reservation again and re-check.
-                with self.cond:
+        # Outer loop: after any ComfyUI yield, recompute victims/unload and start over.
+        # Raising SwitchAborted(comfy) used to 503 waiting requests even though the
+        # prompt would finish — restart the switch instead.
+        while True:
+            saved = (st["switching"], set(st["evicting"]))
+            while self._comfy_blocks_wake():
+                if st["comfy_waiting"] or st["comfy_active"]:
+                    self._yield_to_comfy(engine, saved)
+                    victims, unload_comfy, reason = self._recompute_wake_plan(engine)
                     saved = (st["switching"], set(st["evicting"]))
-                    st["switching"], st["evicting"] = None, set()
-                    self.cond.notify_all()
-                    log(C, f"{engine} wake yields to a waiting ComfyUI prompt")
-                    while st["comfy_active"] or st["switching"] or st["training"]:
-                        self.cond.wait(timeout=2)
-                    st["switching"], st["evicting"] = saved
-                    self.cond.notify_all()
-                continue
-            time.sleep(0.5)
-        self._sleep_list(victims, reason)
-        target = self.wake_target_mb(engine)
-        if unload_comfy:
-            self.comfy_unload(target)
-        attempts = self.s.get("wake_attempts")
-        delay = self.s.get("wake_backoff_sec")
-        for attempt in range(1, attempts + 1):
+                    continue
+                time.sleep(0.5)
             try:
-                before = self.gpu_free_mb()
-                if before is None and self.sleeping[engine]:
-                    log(C, f"waking {engine} with VRAM unknown", "warn")
-                self.wake(engine)
-                self._note_measured(engine, before)
-                self._check_vram_reserve(engine)
-                return
-            except Exception as e:
-                log(C, f"wake {engine} failed (attempt {attempt}/{attempts}): {e}", "error")
-                if attempt == attempts:
-                    analytics.record_wake_failure(
-                        engine, error=str(e), details={"attempt": attempt, "attempts": attempts})
-                    raise RuntimeError(f"{engine} could not wake: {e}") from e
-                analytics.record_wake_retry(
-                    engine, attempt=attempt, error=str(e),
-                    details={"attempts": attempts, "backoff_sec": delay})
+                self._sleep_list(victims, reason, strict=True)
+            except SwitchAborted:
+                raise  # victim would not sleep — not a Comfy race
+            need = self.free_mb(engine)
+            target = self.wake_target_mb(engine)
+            if unload_comfy:
                 self.comfy_unload(target)
-                time.sleep(delay)
-                delay *= 2
+                if self._comfy_blocks_wake():
+                    if st["comfy_waiting"] or st["comfy_active"]:
+                        self._yield_to_comfy(engine, saved)
+                    victims, unload_comfy, reason = self._recompute_wake_plan(engine)
+                    continue
+            try:
+                self._wait_for_vram(engine, need)
+            except SwitchAborted as e:
+                if e.culprit == "comfy":
+                    if st["comfy_waiting"] or st["comfy_active"]:
+                        self._yield_to_comfy(engine, saved)
+                    victims, unload_comfy, reason = self._recompute_wake_plan(engine)
+                    continue
+                raise
+            attempts = self.s.get("wake_attempts")
+            delay = self.s.get("wake_backoff_sec")
+            restart_for_comfy = False
+            for attempt in range(1, attempts + 1):
+                if self._comfy_blocks_wake():
+                    restart_for_comfy = True
+                    break
+                if engine in self.stuck:
+                    # A prior attempt corrupted the engine; do not retry in place.
+                    raise RuntimeError(self.stuck[engine])
+                try:
+                    before = self.gpu_free_mb()
+                    self.wake(engine)
+                    self._note_measured(engine, before)
+                    self._check_vram_reserve(engine)
+                    return
+                except SwitchAborted as e:
+                    if e.culprit == "comfy":
+                        restart_for_comfy = True
+                        break
+                    raise
+                except Exception as e:
+                    log(C, f"wake {engine} failed (attempt {attempt}/{attempts}): {e}", "error")
+                    if engine in self.stuck or attempt == attempts:
+                        analytics.record_wake_failure(
+                            engine, error=str(e),
+                            details={"attempt": attempt, "attempts": attempts})
+                        raise RuntimeError(f"{engine} could not wake: {e}") from e
+                    analytics.record_wake_retry(
+                        engine, attempt=attempt, error=str(e),
+                        details={"attempts": attempts, "backoff_sec": delay})
+                    if self._comfy_blocks_wake():
+                        restart_for_comfy = True
+                        break
+                    self.comfy_unload(target)
+                    time.sleep(delay)
+                    delay *= 2
+            if restart_for_comfy:
+                if st["comfy_waiting"] or st["comfy_active"]:
+                    self._yield_to_comfy(engine, saved)
+                victims, unload_comfy, reason = self._recompute_wake_plan(engine)
+                continue
+            return
 
     def _check_vram_reserve(self, engine: str) -> None:
         """Warn when a woken engine leaves less VRAM free than the desktop reserve."""
@@ -506,6 +859,19 @@ class Arbiter:
         """Ask ComfyUI to drop its models and wait for target_mb free; no-op if it is down."""
         if require_idle:
             while self.comfy_running():  # prompts the hook didn't register
+                # Hook-tracked acquires still in comfy_waiting / comfy_parked are
+                # blocked on loading/switching/inflight/training. Spinning here
+                # deadlocks with them (and Comfy's queue often reports those as
+                # "running"). Single-worker: a blocked acquire means nothing else
+                # is executing. The blocked worker may not act on /free until its
+                # prompt finishes — proceed and warn rather than stall forever.
+                if self.state["comfy_waiting"] > 0 or self.state["comfy_parked"] > 0:
+                    log(C, "ComfyUI idle-wait skipped: hook is blocked on arbiter "
+                           f"(waiting={self.state['comfy_waiting']} "
+                           f"parked={self.state['comfy_parked']}); "
+                           "unload may not free VRAM until that prompt finishes",
+                        "warn")
+                    break
                 time.sleep(5)
         t, vram_b, ram_b = time.time(), self.vram_used_mb(), analytics.ram_used_mb()
         result = self.comfy.unload(target_mb, running=self.comfy_running, free_mb=self.gpu_free_mb)
@@ -539,7 +905,9 @@ class Arbiter:
                     if self.any_inflight(engine) or st["switching"]:
                         self.cond.wait(timeout=5)
                         continue
-                    if st["owner"] == engine:
+                    # Owner alone is not enough: an external stop/restart can leave
+                    # owner set while sleeping is True/None (shim reports asleep when off).
+                    if st["owner"] == engine and self.sleeping[engine] is False:
                         self._admit(engine)
                         return
                 break
@@ -573,7 +941,8 @@ class Arbiter:
                     if prev and prev != engine:
                         self._emit("swap", engine, details={"from": prev, "to": engine})
                 else:
-                    if error is not None:
+                    # SwitchAborted means a victim would not sleep; the target is fine.
+                    if error is not None and not isinstance(error, SwitchAborted):
                         self._mark_unhealthy(engine, str(error))
                     # The failed engine never owns the GPU, even if vLLM woke but /health failed.
                     st["owner"] = next((e for e in self.engines
@@ -590,8 +959,14 @@ class Arbiter:
         with self.cond:
             # Wait out a trainer before counting this prompt: a pending trainer drains
             # comfy_active, so counting first would make each wait for the other.
-            while st["training"]:
-                self.cond.wait(timeout=5)
+            # Count as parked so require_idle / _comfy_blocks_wake can see us — /queue
+            # already reports the hook's prompt as running while we sit here.
+            st["comfy_parked"] += 1
+            try:
+                while st["training"]:
+                    self.cond.wait(timeout=5)
+            finally:
+                st["comfy_parked"] -= 1
             st["comfy_active"] += 1
             st["comfy_waiting"] += 1
             try:
@@ -605,7 +980,14 @@ class Arbiter:
             prev = st["owner"]
             self._begin_switch("comfy", victims)
         try:
-            self._sleep_list(victims, "ComfyUI prompt")
+            try:
+                self._sleep_list(victims, "ComfyUI prompt", strict=True)
+            except SwitchAborted:
+                # The hook will not call /gpu/release on a refused acquire.
+                with self.cond:
+                    st["comfy_active"] = max(0, st["comfy_active"] - 1)
+                    self.cond.notify_all()
+                raise
             with self.cond:
                 st["owner"] = "comfy"
                 log(C, "ComfyUI owns the GPU")
@@ -624,14 +1006,48 @@ class Arbiter:
         """Called by an engine container's entrypoint before `vllm serve`."""
         st = self.state
         with self.cond:
-            # If this engine still holds the claim (vLLM crashed and restarted), waiting
-            # for the parked ComfyUI prompts/engines would deadlock, so just renew it.
-            renew = time.time() < st["loading_until"][engine]
+            # Auto-restart may have set loading_until so probes stay soft. That must
+            # NOT count as a renewal — otherwise a load races an active ComfyUI prompt.
+            # Re-read from_restart each wait pass: the restart command may return (and
+            # set the flag) only after this entrypoint has already started waiting.
+            from_restart = engine in self._loading_from_restart
+            renew = (not from_restart) and time.time() < st["loading_until"][engine]
             if not renew:
-                while not (not self.loading_engines(engine) and st["comfy_active"] == 0
-                           and not self.any_inflight(engine) and not st["switching"]
-                           and not st["training"]):
+                # Restart claims: wait only for prompts that are actually running
+                # (comfy_active - comfy_waiting) and for a ready training lease.
+                # Waiting for comfy_waiting / a non-ready trainer deadlocks — those
+                # sides are blocked on this loading claim clearing.
+                # Keep the restart flag through this wait so peers still see us as a
+                # pre-entrypoint claim (not a live load). Dropping it earlier makes
+                # two waiters treat each other as live and deadlock until claims expire.
+                while True:
+                    from_restart = engine in self._loading_from_restart
+                    # Another /gpu/loading for this engine already went live (discarded
+                    # the flag and set loading_until). Treat this call as a renewal so
+                    # we do not wait on comfy_waiting prompts that are blocked on us.
+                    if not from_restart and time.time() < st["loading_until"][engine]:
+                        renew = True
+                        break
+                    peers = self.loading_engines(engine)
+                    if from_restart:
+                        peers = [e for e in peers if e not in self._loading_from_restart]
+                    other_loading = bool(peers)
+                    inflight = self.any_inflight(engine)
+                    switching = bool(st["switching"])
+                    if from_restart:
+                        running = st["comfy_active"] - st["comfy_waiting"]
+                        training_ready = bool(st["training"] and st["training"].get("ready"))
+                        if not (other_loading or inflight or switching
+                                or running > 0 or training_ready):
+                            break
+                    else:
+                        if not (other_loading or st["comfy_active"] > 0 or inflight
+                                or switching or st["training"]):
+                            break
                     self.cond.wait(timeout=5)
+            # Claim is about to go live — peers must wait on us from here.
+            from_restart = engine in self._loading_from_restart
+            self._loading_from_restart.discard(engine)
             st["loading_until"][engine] = time.time() + self.s.get("loading_max_sec")
             # Tell startup_watcher this engine is (re)starting, so it ends the claim as
             # soon as the new backend is healthy instead of waiting out loading_max_sec.
@@ -645,8 +1061,14 @@ class Arbiter:
         finally:
             with self.cond:
                 self._end_switch(engine)
-        self._emit("load", engine, details={"renew": renew, "free_mb": self.free_mb(engine)})
-        self.comfy_unload(self.wake_target_mb(engine), require_idle=not renew)
+        self._emit("load", engine, details={"renew": renew, "free_mb": self.free_mb(engine),
+                                            "from_restart": from_restart})
+        # Restart claims already waited for truly-running prompts above. Ordinary
+        # loads still require_idle for hook-missed queue work; comfy_unload breaks
+        # that wait if comfy_waiting or comfy_parked > 0 (those acquires are blocked
+        # on this claim or on a pending trainer).
+        self.comfy_unload(self.wake_target_mb(engine),
+                          require_idle=not renew and not from_restart)
 
     # ------------------------------------------------------------ training lease
     def _lease_locked(self, lease: str | None) -> dict:
@@ -677,6 +1099,11 @@ class Arbiter:
             self.cond.notify_all()
             log(C, f"training requested ({reason or 'no reason given'}); draining the GPU")
             try:
+                # Wait for every Comfy claim (including prompts still in comfy_acquire).
+                # Those already passed the pre-count training check and never re-check
+                # it; skipping them races unload(require_idle) against switching and
+                # deadlocks, or gives the GPU to both. Restart deadlocks stay fixed
+                # because engine_loading ignores a trainer that is not ready yet.
                 while (self.any_inflight() or self.loading_engines() or st["switching"]
                        or st["comfy_active"]):
                     self.cond.wait(timeout=2)
@@ -860,7 +1287,9 @@ class Arbiter:
                 **self.stats[e].snapshot(),
             }
         room = self.usable()
-        return {"owner": st["owner"], "comfy_active": st["comfy_active"], "comfy_queue": self.comfy_queue,
+        return {"owner": st["owner"], "comfy_active": st["comfy_active"],
+                "comfy_waiting": st["comfy_waiting"], "comfy_parked": st["comfy_parked"],
+                "comfy_queue": self.comfy_queue,
                 "comfy_health": _health_view(self.comfy_health),
                 "gpu": self.gpu, "engines": engines, "idle_sleep_sec": self.s.get("idle_sleep_sec"),
                 "placement": "shared" if self.shared() else "exclusive",
@@ -936,6 +1365,13 @@ class Arbiter:
         """Park a newly-up engine, or wake it if it is marked to load on boot."""
         with self.cond:
             self.state["loading_until"][engine] = 0.0
+            # Healthy without /gpu/loading (e.g. shim cold start) — drop a stale
+            # restart flag so a later ordinary load is not treated as a restart.
+            self._loading_from_restart.discard(engine)
+            # A new process is up — clear corrupted/stuck left by a failed wake.
+            if engine in self.stuck:
+                log(C, f"{engine} backend ready; clearing stuck after restart")
+                self._clear_stuck_after_restart(engine)
             busy = self.state["owner"] == engine or self.state["inflight"][engine]
             # A trainer owns the card: park the engine instead of waking it.
             boot = self.wants_boot(engine) and not self.state["training"]
@@ -966,10 +1402,15 @@ class Arbiter:
                     self._end_switch(engine)
 
     def _backend_up(self, engine: str) -> bool:
-        """Backend answers /is_sleeping and reports healthy. Callers must not hold `self.cond`."""
+        """Backend answers /is_sleeping and reports healthy. Callers must not hold `self.cond`.
+
+        Probes the backend controller directly. `probe_engine_health` stays "unhealthy"
+        while the engine is marked corrupted, which would prevent recovery after a
+        real process restart.
+        """
         if self.is_sleeping(engine) is None:
             return False
-        return self.probe_engine_health(engine)[0] == "healthy"
+        return self.ctl[engine].probe_health(self.s.get("health_timeout_sec"))[0] == "healthy"
 
     def startup_watcher(self, engine: str) -> None:
         """Once an engine is up, park it (or boot-load it); repeat after restarts.

@@ -29,6 +29,7 @@ class Field:
     min: float | None = None
     max: float | None = None
     section: str = ""    # optional heading inside a group; unknown sections just render their key
+    locked: bool = False  # env-only; ignored from settings.json and rejected by update()
 
 
 GROUPS = {
@@ -44,6 +45,7 @@ SECTIONS = {
     "engines": "Engines",
     "switching": "Switching & swapping",
     "health": "Health checks",
+    "recovery": "Auto-restart",
     "vram": "VRAM probe",
     "budget": "Shared VRAM budget",
     "reserve": "System reserve",
@@ -91,6 +93,48 @@ FIELDS: list[Field] = [
           "HEALTH_TIMEOUT_SEC", min=0.05,
           help="HTTP timeout for each health probe. Also used to verify the engine after a wake.",
           section="health"),
+    Field("sleep_attempts", "arbiter", "Sleep attempts", "int", 3, "SLEEP_ATTEMPTS",
+          min=1, max=10,
+          help="How many times to retry putting an engine to sleep during a switch before "
+               "marking it stuck and aborting.",
+          section="switching"),
+    Field("sleep_backoff_sec", "arbiter", "Sleep retry backoff (s)", "float", 1.0,
+          "SLEEP_BACKOFF_SEC", min=0,
+          help="Initial delay between sleep attempts; doubles after each failure.",
+          section="switching"),
+    Field("engine_restart_cmd", "arbiter", "Engine restart command", "str", "",
+          "ENGINE_RESTART_CMD", live=False, locked=True,
+          help="Env-only. Empty disables auto-restart (default). Set to 'shim' to POST "
+               "/restart on the engine backend (engine-shim), 'docker:<container>' to POST "
+               "to DOCKER_SOCKET, or a shell command with {name} for the engine name. "
+               "Plain vLLM has no /restart route — leave empty or use docker:/shim.",
+          section="recovery"),
+    Field("comfy_restart_cmd", "arbiter", "ComfyUI restart command", "str", "",
+          "COMFY_RESTART_CMD", live=False, locked=True,
+          help="Env-only. Empty disables (default). Shell command or docker:<container> "
+               "when ComfyUI stays unreachable. Example: 'docker:comfyui'.",
+          section="recovery"),
+    Field("docker_socket", "arbiter", "Docker socket", "str", "/var/run/docker.sock",
+          "DOCKER_SOCKET", live=False, locked=True,
+          help="Env-only. Unix socket used by docker:<container> restart commands.",
+          section="recovery"),
+    Field("restart_after_failures", "arbiter", "Restart after failures", "int", 3,
+          "RESTART_AFTER_FAILURES", min=1, max=100,
+          help="Consecutive unhealthy/unreachable health probes before running the restart "
+               "command. Stuck engines (failed wake that cannot sleep) restart immediately.",
+          section="recovery"),
+    Field("restart_backoff_sec", "arbiter", "Restart backoff (s)", "float", 60.0,
+          "RESTART_BACKOFF_SEC", min=0,
+          help="Minimum time between restart attempts for the same target.",
+          section="recovery"),
+    Field("restart_max", "arbiter", "Max restarts per window", "int", 3,
+          "RESTART_MAX", min=1, max=50,
+          help="Cap on restart attempts per target inside the window below.",
+          section="recovery"),
+    Field("restart_window_sec", "arbiter", "Restart window (s)", "int", 1800,
+          "RESTART_WINDOW_SEC", min=60,
+          help="Rolling window used with Max restarts per window.",
+          section="recovery"),
     Field("gpu_probe", "arbiter", "VRAM probe", "choice", "auto", "GPU_PROBE",
           choices=("auto", "nvml", "nvidia-smi", "comfy", "off"),
           help="auto tries NVML, then nvidia-smi, then ComfyUI. off disables probing.",
@@ -265,6 +309,9 @@ def _coerce(f: Field, value):
             host, _, port = str(e.get("backend", "")).rpartition(":")
             if not name or name in seen or not host or not port.isdigit():
                 raise ValueError(f"bad engine entry: {e}")
+            # Names go into restart shell templates; keep them shell-safe.
+            if not all(c.isalnum() or c in "._-" for c in name):
+                raise ValueError(f"engine name {name!r} must be [A-Za-z0-9._-]+")
             if e["free_mb"] < 0:
                 raise ValueError(f"{name}: free_mb must be >= 0")
             seen.add(name)
@@ -317,11 +364,13 @@ class Settings:
             except ValueError:
                 self.saved = {}
             for k, v in self.saved.items():
-                if k in BY_KEY:
-                    try:
-                        self._values[k] = _coerce(BY_KEY[k], v)
-                    except (ValueError, TypeError):
-                        pass
+                f = BY_KEY.get(k)
+                if not f or f.locked:
+                    continue  # locked fields are env-only (restart commands must not come from the dashboard file)
+                try:
+                    self._values[k] = _coerce(f, v)
+                except (ValueError, TypeError):
+                    pass
         # Values in effect at start; a non-live field that differs needs a restart.
         self.boot = json.loads(json.dumps(self._values))
 
@@ -355,6 +404,8 @@ class Settings:
         for k, v in changes.items():
             if k not in BY_KEY:
                 raise ValueError(f"unknown setting {k}")
+            if BY_KEY[k].locked:
+                raise ValueError(f"{k} is set by environment only")
             clean[k] = _coerce(BY_KEY[k], v)
         with self._lock:
             old = {k: self._values[k] for k in clean}
