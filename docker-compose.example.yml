@@ -22,6 +22,13 @@ services:
       - TEXT_ONLY_ENGINES=qwen
       - COMFY_URL=http://127.0.0.1:8188
       - OVMS_UPSTREAM=http://127.0.0.1:8010
+      # When an engine is stuck or stays down, restart its container (optional).
+      # Empty (default) disables auto-restart. Prefer docker:<name> (Docker socket,
+      # no docker CLI) or ENGINE_RESTART_CMD=shim if an engine-shim exposes /restart.
+      # Mounting the socket is root-equivalent — keep it opt-in.
+      #   volumes: [..., /var/run/docker.sock:/var/run/docker.sock]
+      # - ENGINE_RESTART_CMD=docker:vllm-{name}
+      # - COMFY_RESTART_CMD=docker:comfyui
 
   # ── vLLM engines ────────────────────────────────────────────────────────────
   # Placeholders: swap the image tag and model names for your own. Each engine

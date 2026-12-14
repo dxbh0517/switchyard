@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler
+from unittest import mock
 
 import _ports
 from switchyard import config
@@ -241,19 +242,17 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(status, "unreachable")
         self.assertTrue(err)
 
-    def test_wake_retries_then_succeeds_with_backoff(self):
+    def test_failed_wake_marks_corrupted_and_does_not_retry_in_place(self):
+        """A failed /wake_up corrupts vLLM; further in-place wake attempts are skipped."""
         self.start({"wake_attempts": 3, "wake_backoff_sec": 0.08})
         self.wait_health("a", "healthy")
-        self.a_state["wake_fails"] = 2
+        self.a_state["wake_fails"] = 10
         code, body, _ = self.chat(self.la, timeout=10)
-        self.assertEqual(code, 200)
-        self.assertTrue(body["awake_when_served"])
-        times = self.a_state["wake_times"]
-        self.assertEqual(len(times), 3)
-        g0, g1 = times[1] - times[0], times[2] - times[1]
-        self.assertGreaterEqual(g0, 0.05)
-        self.assertGreaterEqual(g1, 0.12)
-        self.assertGreater(g1, g0)
+        self.assertEqual(code, 503)
+        self.assertEqual(len(self.a_state["wake_times"]), 1,
+                         "must not retry /wake_up on a corrupted engine")
+        self.assertIn("a", self.arb.stuck)
+        self.assertIn("corrupted", self.arb.stuck["a"])
 
     def test_wake_exhaustion_marks_unhealthy_releases_owner_and_503s(self):
         self.start({"wake_attempts": 2, "wake_backoff_sec": 0.02})
@@ -270,6 +269,7 @@ class HealthTests(unittest.TestCase):
         code2, _, _ = self.chat(self.la, timeout=5)
         self.assertLess(time.time() - t0, 1.0)
         self.assertEqual(code2, 503)
+        # b can still take the GPU; a is stuck/corrupted and must not be woken.
         code_b, body_b, _ = self.chat(self.lb, timeout=10)
         self.assertEqual(code_b, 200)
         self.assertTrue(body_b["awake_when_served"])
@@ -284,28 +284,50 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(code, 503)
         self.assertIn("could not wake", body["error"])
         self.assertFalse(self.a_state["weights_mapped"], "half-woken engine kept its weights")
+        # First failure marks the engine corrupted; further in-place wake retries are skipped.
         calls = [c for c in self.a_state["calls"] if c.startswith(("/collective_rpc", "/sleep"))]
-        self.assertEqual(calls, ["/collective_rpc", "/sleep?level=2"] * 2)
+        self.assertEqual(calls, ["/collective_rpc", "/sleep?level=2"])
         self.assertTrue(self.arb.sleeping["a"])
+        self.assertIn("a", self.arb.stuck)
+        self.assertIn("corrupted", self.arb.stuck["a"])
 
-    def test_engine_that_cannot_sleep_after_failed_wake_is_stuck_until_it_recovers(self):
+    def test_engine_corrupted_after_failed_wake_needs_restart(self):
+        """A failed /wake_up corrupts vLLM; /sleep and /health must not clear stuck."""
         self.start({"wake_attempts": 2, "wake_backoff_sec": 0.02})
         self.wait_health("a", "healthy")
         self.a_state["reload_fails"] = 1
-        self.a_state["sleep_fails"] = 3  # rollback fails, then the wake retry's and one probe's
+        self.a_state["sleep_fails"] = 0  # /sleep returns 200 but engine is still corrupted
         code, body, _ = self.chat(self.la, timeout=10)
         self.assertEqual(code, 503)
-        self.assertIn("restart the engine", body["error"])
+        self.assertIn("could not wake", body["error"])
         self.assertEqual(self.a_state["calls"].count("/collective_rpc"), 1,
                          "must not try to reload a stuck engine again")
         self.assertEqual(self.arb.status()["engines"]["a"]["state"], "stuck")
+        self.assertIn("corrupted", self.arb.stuck["a"])
+        self.assertIn("a", self.arb.corrupted)
         self.assertEqual(self.arb.probe_engine_health("a")[0], "unhealthy")
-        self.assertTrue(self.a_state["weights_mapped"])
-        # Restarted (or otherwise recovered): the next probe's sleep works.
-        self.assertEqual(self.arb.probe_engine_health("a")[0], "healthy")
-        self.assertFalse(self.a_state["weights_mapped"])
+        # /health alone must not clear a corrupted engine.
+        self.a_state["health_status"] = 200
+        self.assertEqual(self.arb.probe_engine_health("a")[0], "unhealthy")
+        self.assertIn("a", self.arb.stuck)
+        # Direct backend probe still sees healthy so post-restart wait can succeed.
+        self.assertTrue(self.arb._backend_up("a"),
+                        "_backend_up must ignore the corrupted flag")
+        # A process restart (startup_watcher / on_backend_ready) clears it.
+        self.arb.on_backend_ready("a")
         self.assertNotIn("a", self.arb.stuck)
-        self.assertEqual(self.arb.status()["engines"]["a"]["state"], "asleep")
+        self.assertNotIn("a", self.arb.corrupted)
+
+    def test_connection_refused_on_wake_does_not_mark_corrupted(self):
+        self.start({"wake_attempts": 1, "wake_backoff_sec": 0})
+        self.wait_health("a", "healthy")
+        self.arb.sleeping["a"] = True
+        self.arb.ctl["a"].wake = mock.Mock(
+            side_effect=RuntimeError("cannot reach backend (Connection refused)"))
+        with self.assertRaises(RuntimeError):
+            self.arb.wake("a")
+        self.assertNotIn("a", self.arb.corrupted)
+        self.assertNotIn("a", self.arb.stuck)
 
     def test_not_healthy_after_wake_counts_as_failure(self):
         self.start({"wake_attempts": 2, "wake_backoff_sec": 0.02})

@@ -30,7 +30,7 @@ from .events import log
 
 KINDS = (
     "load", "unload", "wake", "sleep", "swap", "evict",
-    "health_check", "wake_retry", "wake_failure", "oom", "error",
+    "health_check", "wake_retry", "wake_failure", "oom", "error", "restart",
 )
 ERROR_KINDS = ("error", "oom", "wake_failure")
 
@@ -487,3 +487,11 @@ def record_evict(engine: str | None = None, reason: str | None = None,
     if reason is not None:
         extra["reason"] = reason
     emit("evict", engine=engine, details=extra, **fields)
+
+
+def record_restart(engine: str | None = None, reason: str | None = None,
+                   details: dict | None = None, **fields) -> None:
+    extra = {**(details or {})}
+    if reason is not None:
+        extra["reason"] = reason
+    emit("restart", engine=engine, details=extra, **fields)

@@ -78,7 +78,10 @@ class ArbiterReserveTests(unittest.TestCase):
     def test_vram_reserve_shrinks_budget_and_raises_wake_target(self):
         self.s.update({"vram_reserve_mb": 2048, "vram_budget_mb": 24000, "vram_safety_mb": 1000})
         self.assertEqual(self.arb.usable(), 24000 - 1000 - 2048)
+        # wake_target_mb still includes the reserve (unload soft target).
         self.assertEqual(self.arb.wake_target_mb("a"), 1000 + 2048)
+        # Hard VRAM gate uses free_mb only — reserve is a warning, not a 503.
+        self.assertEqual(self.arb.free_mb("a"), 1000)
 
     def test_low_ram_unloads_idle_comfy_once_per_cooldown(self):
         freed = self.c_state["freed"]

@@ -61,7 +61,9 @@ Ports match the default `ENGINES` value (`qwen=127.0.0.1:8002@8000:…,vision=12
 - **Availability:** an engine with **On** unchecked (or `:off` in `ENGINES`) is not bound and is not woken. Apply that change with a restart.
 - **Text-only engines:** image parts in requests to a text-only engine are replaced with a short note, so the request doesn't fail with HTTP 400.
 - **VRAM:** free/used/total are read from the GPU when possible (NVML, then `nvidia-smi`), with ComfyUI `/system_stats` as a fallback. `/gpu/status` and the dashboard show the reading and which source produced it. If nothing can be read, wake and unload log a warning and continue.
-- **Health:** a background thread probes each engine's `/health` and ComfyUI `/system_stats` every `HEALTH_INTERVAL_SEC` (HTTP calls do not hold the arbiter lock). State is `healthy`, `unhealthy`, or `unreachable`. An engine that is unhealthy, or unreachable after it has been up, is not sent traffic: clients get HTTP 503 with a `Retry-After` header. A failed wake (HTTP error, timeout, or still unhealthy after wake) is retried with exponential backoff (`WAKE_ATTEMPTS`, `WAKE_BACKOFF_SEC`). If every attempt fails, the engine is marked unhealthy, GPU ownership is released, and waiting requests fail fast instead of hanging. Traffic resumes automatically once a later health check succeeds.
+- **Health:** a background thread probes each engine's `/health` and ComfyUI `/system_stats` every `HEALTH_INTERVAL_SEC` (HTTP calls do not hold the arbiter lock). State is `healthy`, `unhealthy`, or `unreachable`. An engine that is unhealthy, unreachable after it has been up, or stuck after a failed wake is not sent traffic: clients get HTTP 503 with a `Retry-After` header. A failed `/wake_up` that leaves vLLM partially loaded marks the engine corrupted (only a process restart clears it). Connection refused during wake does not. Other wake failures may retry with backoff (`WAKE_ATTEMPTS`, `WAKE_BACKOFF_SEC`). If free VRAM stays below the engine's `free_mb` after unload, the switch aborts with 503 instead of waking into OOM; `VRAM_RESERVE_MB` is a soft target for unload, not that hard gate. Traffic resumes automatically once a later health check succeeds (or after a configured auto-restart).
+- **Safer switches:** if a victim engine cannot sleep during a switch, Switchyard aborts the wake instead of loading another model into contested VRAM. The ComfyUI hook treats an HTTP refusal from `/gpu/acquire` as hard (prompt does not run); connection refused stays fail-open so ComfyUI still works when Switchyard is down.
+- **Auto-restart:** set `ENGINE_RESTART_CMD` / `COMFY_RESTART_CMD` (environment only) to `shim` (POST `/restart` on the engine backend), `docker:<container>` (POSTs to `DOCKER_SOCKET`), or a shell command with `{name}`. Soft recovery (retry sleep / unload) runs first; stuck engines and backends that fail `RESTART_AFTER_FAILURES` consecutive probes are then restarted with backoff. Empty commands leave auto-restart off (the default — plain vLLM has no `/restart` route).
 
 ## Quick start
 
@@ -119,7 +121,7 @@ The vLLM engines must run with `--enable-sleep-mode` and `VLLM_SERVER_DEV_MODE=1
       - vllm-serve
 ```
 
-To install the ComfyUI hook, copy `comfyui_node/gpu_arbiter` into `ComfyUI/custom_nodes/`. If Switchyard isn't reachable at `http://host.docker.internal:8000`, set `GPU_ARBITER_URL`.
+To install the ComfyUI hook, copy `comfyui_node/gpu_arbiter` into `ComfyUI/custom_nodes/` and restart ComfyUI. The hook wraps `execute_async` (current ComfyUI) and `execute` (older builds). If Switchyard isn't reachable at `http://host.docker.internal:8000`, set `GPU_ARBITER_URL`. After upgrading ComfyUI, re-copy the hook — an old install that only patches `execute` will silently stop claiming the GPU.
 
 Without Docker, run `python3 -m switchyard`. Set `SWITCHYARD_SETTINGS` to say where the settings file goes. `python3 -m switchyard --help` (or `switchyard --help`) prints the version, the subcommands (`ctl`, `tray`, `update`), key environment variables, and a reminder to keep the dashboard on localhost or set `SWITCHYARD_TOKEN`. `--version` prints the version and exits.
 
@@ -146,6 +148,15 @@ Settings come from three places. A value saved in the dashboard (written to `/da
 | `WAKE_BACKOFF_SEC` | `1` | live | Initial delay between wake attempts; doubles after each failure (1s, 2s, 4s, …). |
 | `HEALTH_INTERVAL_SEC` | `15` | live | How often to probe vLLM `/health` and ComfyUI `/system_stats`. |
 | `HEALTH_TIMEOUT_SEC` | `5` | live | HTTP timeout for each health probe, and for the post-wake health check. |
+| `ENGINE_RESTART_CMD` | _(empty)_ | env-only | Restart a stuck or repeatedly unhealthy vLLM engine. Empty disables (default). `shim` POSTs `/restart` on the engine backend; `docker:vllm-{name}` uses the Docker socket; or a shell command with `{name}`. Not editable from the dashboard. |
+| `COMFY_RESTART_CMD` | _(empty)_ | env-only | Restart ComfyUI when it stays unreachable (`docker:comfyui` or a shell command). Empty disables. Env-only. |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | env-only | Unix socket for `docker:` restart commands. |
+| `SLEEP_ATTEMPTS` | `3` | live | Retries when putting an engine to sleep during a switch before aborting. |
+| `SLEEP_BACKOFF_SEC` | `1` | live | Initial delay between sleep attempts; doubles after each failure. |
+| `RESTART_AFTER_FAILURES` | `3` | live | Consecutive failed health probes before running the restart command. Stuck engines (failed wake that cannot sleep) restart immediately when a command is set. |
+| `RESTART_BACKOFF_SEC` | `60` | live | Minimum seconds between restart attempts for the same target. |
+| `RESTART_MAX` | `3` | live | Cap on restarts per target inside `RESTART_WINDOW_SEC`. |
+| `RESTART_WINDOW_SEC` | `1800` | live | Rolling window for `RESTART_MAX`. |
 | `COMFY_FREE_WAIT_SEC` | `30` | live | How long to wait for ComfyUI's unload to free the target VRAM. |
 | `LOADING_MAX_SEC` | `900` | live | How long a starting engine may hold the GPU before its claim expires. |
 | `SHARED_VRAM` | `false` | live | Off: one occupant (today's behavior). On: keep several engines resident while they fit the budget; those engines serve in parallel. |
