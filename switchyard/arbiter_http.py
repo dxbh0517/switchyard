@@ -69,6 +69,11 @@ def health_monitor(arb) -> None:
                     arb._release_owner(e)
                 h = arb.health[e]
                 stuck = e in arb.stuck
+                # A KV-budget miss stays down until the serve flags change.
+                # Restarting only stops an already-stopped container.
+                unrecoverable = getattr(arb, "unrecoverable", None)
+                if isinstance(unrecoverable, dict) and e in unrecoverable:
+                    continue
                 if stuck or arb.unavailable(e):
                     to_restart.append((e, h.get("last_error") or status,
                                        h["consecutive_failures"], stuck))
@@ -107,7 +112,8 @@ def make_handler(arb, engine: str):
                     arb.comfy_acquire()
                 except Exception as e:
                     log(C, f"ComfyUI acquire refused: {e}", "error")
-                    self.send_json(503, {"error": str(e)})
+                    self.send_json(503, {"error": {"message": str(e), "type": "server_error",
+                                                   "code": "gpu_unavailable"}})
                     return True
                 self.send_json(200, {"owner": "comfy"})
             elif p == "/gpu/release" and self.command == "POST":
@@ -163,7 +169,10 @@ def make_handler(arb, engine: str):
             if down and not infer:
                 err = EngineUnavailable(engine, down, arb.retry_after())
                 arb.stats[engine].inc("errors")
-                self.send_json(503, {"error": str(err), "engine": engine, "health": err.health},
+                # OpenAI-shaped error so vllm-sr / Open WebUI can decode it.
+                self.send_json(503, {"error": {"message": str(err), "type": "server_error",
+                                               "code": "engine_unavailable",
+                                               "param": engine}},
                                extra={"Retry-After": str(err.retry_after)})
                 return
             if not infer:
@@ -177,12 +186,15 @@ def make_handler(arb, engine: str):
                     arb.engine_enter(engine)
                 except EngineUnavailable as e:
                     arb.stats[engine].inc("errors")
-                    self.send_json(503, {"error": str(e), "engine": e.engine, "health": e.health},
+                    self.send_json(503, {"error": {"message": str(e), "type": "server_error",
+                                                   "code": "engine_unavailable",
+                                                   "param": e.engine}},
                                    extra={"Retry-After": str(e.retry_after)})
                     return
                 except Exception as e:
                     arb.stats[engine].inc("errors")
-                    self.send_json(503, {"error": str(e)},
+                    self.send_json(503, {"error": {"message": str(e), "type": "server_error",
+                                                   "code": "gpu_switch_failed"}},
                                    extra={"Retry-After": str(arb.retry_after())})
                     return
                 arb.stats[engine].inc("requests")
@@ -199,7 +211,9 @@ def make_handler(arb, engine: str):
                 except Exception as e:
                     if infer:
                         arb.stats[engine].inc("errors")
-                    self.send_json(502, {"error": f"{engine} backend unavailable: {e}"})
+                    self.send_json(502, {"error": {"message": f"{engine} backend unavailable: {e}",
+                                                   "type": "server_error",
+                                                   "code": "backend_unavailable"}})
                     return
                 try:
                     if infer and resp.status >= 400:

@@ -9,9 +9,13 @@ that race.
 """
 from __future__ import annotations
 
+import os
 import random
 import socket
 import threading
+
+# Read VRAM from the fake ComfyUI, not this machine's real (possibly busy) GPU.
+os.environ.setdefault("GPU_PROBE", "comfy")
 
 _LOW, _HIGH = 20000, 32000
 _lock = threading.Lock()
