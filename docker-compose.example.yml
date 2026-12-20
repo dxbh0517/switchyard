@@ -13,6 +13,10 @@ services:
     container_name: switchyard
     restart: unless-stopped        # the dashboard's "Restart" button relies on this
     network_mode: host             # reaches engines, ComfyUI and OVMS on localhost
+    # Optional: name the programs using each engine (README, "Who is using an engine").
+    # Both give the container a view of every process on the host, so they are opt-in.
+    # pid: host
+    # cap_add: [SYS_PTRACE]
     volumes:
       - ./models/granite-speech-5.0-470m-turboctc:/models/granite-speech-5.0-470m-turboctc:ro
       - switchyard-data:/data      # settings saved from the dashboard

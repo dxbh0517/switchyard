@@ -60,6 +60,11 @@ h1{font-size:18px;margin:0;letter-spacing:-.01em;font-weight:650}
 .chip.loading{background:var(--amber-soft);color:var(--amber)}
 .chip.down,.chip.stuck,.chip.error,.chip.unhealthy,.chip.unreachable{background:var(--red-soft);color:var(--red)}
 .chip.disabled{background:var(--idle-soft);color:var(--ink-3)}
+.users{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:-6px;font-size:12px;color:var(--ink-3)}
+.user{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:99px;border:1px solid var(--line);color:var(--ink-2);overflow-wrap:anywhere}
+.user b{font-weight:600}
+.user.active{background:var(--accent-soft);border-color:transparent;color:var(--accent)}
+.user.waiting{background:var(--amber-soft);border-color:transparent;color:var(--amber)}
 .stats{display:flex;gap:22px;flex-wrap:wrap}
 .stat{min-width:64px}
 .stat .k{font-size:11px;color:var(--ink-3)}
@@ -238,6 +243,18 @@ async function act(component, action, target){
 
 /* ---------- status ---------- */
 function stat(k, v){ return `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`; }
+function usersRow(clients){
+  if(!clients || !clients.length) return "";
+  const pill = c => {
+    const busy = c.active || c.waiting, cls = c.active ? "active" : c.waiting ? "waiting" : "";
+    const what = [c.active ? `${c.active} active` : "", c.waiting ? `${c.waiting} waiting` : ""].filter(Boolean).join(", ");
+    const when = busy ? `${what} · ${fmtDur(Math.round(c.busy_sec||0))}` : `${fmtDur(c.last_seen_sec||0)} ago`;
+    const tip = [c.pid ? `pid ${c.pid}` : "", c.address ? `from ${c.address}` : "", c.agent ? `agent ${c.agent}` : "", `${c.requests||0} finished`].filter(Boolean).join(" · ");
+    return `<span class="user ${cls}" title="${esc(tip)}"><b>${esc(c.name)}</b>${when}</span>`;
+  };
+  const now = clients.filter(c => c.active || c.waiting), past = clients.filter(c => !c.active && !c.waiting).slice(0, 5);
+  return `<div class="users">${now.length ? `<span>In use by</span>${now.map(pill).join("")}` : ""}${past.length ? `<span>Recently</span>${past.map(pill).join("")}` : ""}</div>`;
+}
 function renderStatus(s){
   $("#ver").textContent = "v" + s.version;
   $("#up").textContent = "up " + fmtDur(s.uptime);
@@ -254,6 +271,8 @@ function renderStatus(s){
     const others = (a.resident || []).filter(n => n !== a.owner);
     let held = owner ? `Held by <b>${esc(owner)}</b>` : "Idle — every engine asleep";
     if(a.placement === "shared" && others.length) held += ` · also ${others.map(esc).join(", ")}`;
+    const users = ((a.engines[a.owner] || {}).clients || []).filter(c => c.active).map(c => c.name);
+    if(users.length) held += ` · in use by <b>${esc([...new Set(users)].join(", "))}</b>`;
     $("#gowner").innerHTML = held;
     if(g.total_mb){
       const used = g.used_mb != null ? g.used_mb : (g.total_mb - g.free_mb);
@@ -288,6 +307,7 @@ function renderStatus(s){
           <div class="lane-sub">:${e.listen} → ${esc(e.backend)}${e.text_only ? " · text-only" : ""}${badge}${e.vram_mb ? " · "+e.vram_mb+" MiB" : ""}${h.last_error ? ` · ${esc(h.last_error)}` : ""}</div></div>
         <div class="stats">${stat("in flight", n(e.inflight||0))}${stat("requests", n(e.requests||0))}${stat("wakes", n(e.wakes||0))}${stat("last wake", e.last_wake_sec ? e.last_wake_sec+"s" : "—")}${stat("sleeps in", left == null ? "—" : fmtDur(left))}${e.errors ? stat("errors", n(e.errors)) : ""}</div>
         <div class="acts">${enabled?`<button data-a="warm" data-t="${esc(name)}" ${e.state==="awake"?"disabled":""}>Wake</button><button data-a="sleep" data-t="${esc(name)}" ${e.state!=="awake"||e.inflight?"disabled":""}>Sleep</button>`:""}</div>
+        ${usersRow(e.clients)}
       </div>`;
     }
     const q = a.comfy_queue || {};

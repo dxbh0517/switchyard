@@ -282,6 +282,24 @@ def format_engines(arbiter: dict) -> str:
     return table + "\n\n" + comfy
 
 
+def format_clients(arbiter: dict) -> str:
+    """Programs using each engine now, then those seen recently."""
+    rows = []
+    for name, e in (arbiter.get("engines") or {}).items():
+        for c in (e.get("clients") or []) if isinstance(e, dict) else []:
+            if not isinstance(c, dict):
+                continue
+            active, waiting = c.get("active") or 0, c.get("waiting") or 0
+            bits = [f"{active} active"] * bool(active) + [f"{waiting} waiting"] * bool(waiting)
+            now = f"{', '.join(bits)} ({_fmt_dur(c.get('busy_sec'))})" if bits else \
+                f"{_fmt_dur(c.get('last_seen_sec'))} ago"
+            rows.append([name, e.get("state"), c.get("name"), now, c.get("requests"), c.get("pid"),
+                         c.get("address") or "local", c.get("agent")])
+    if not rows:
+        return "No program has used an engine recently"
+    return format_table(["ENGINE", "STATE", "PROGRAM", "USING", "DONE", "PID", "FROM", "AGENT"], rows)
+
+
 def format_budget(view: dict) -> str:
     gpu = view.get("gpu") if isinstance(view.get("gpu"), dict) else {}
     lines = [
@@ -348,6 +366,10 @@ def run(args: argparse.Namespace) -> None:
         _emit(args.json, {"owner": arb.get("owner"), "engines": arb.get("engines") or {}},
               format_engines(arb))
         return
+    if cmd == "clients":
+        _emit(args.json, {n: e.get("clients") or [] for n, e in (arb.get("engines") or {}).items()},
+              format_clients(arb))
+        return
     if cmd == "budget":
         view = budget_view(status)
         _emit(args.json, view, format_budget(view))
@@ -362,6 +384,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         epilog="""commands:
   status              owner, engines, sleeping/awake, VRAM
   engines             list engines
+  clients             programs using each engine now, and recently
   wake|load ENGINE    wake an engine (dashboard action: warm)
   sleep|unload ENGINE put an engine to sleep
   swap ENGINE         give the GPU to an engine (same as wake)
@@ -378,7 +401,7 @@ Environment: SWITCHYARD_URL (default http://127.0.0.1:8100), SWITCHYARD_TOKEN
     p.add_argument("--token", default=None, help="Bearer token (env SWITCHYARD_TOKEN)")
     p.add_argument("--json", action="store_true", help="print JSON instead of a table")
     p.add_argument("command", choices=[
-        "status", "engines", "wake", "load", "sleep", "unload", "swap", "comfy-unload", "training-end", "budget",
+        "status", "engines", "clients", "wake", "load", "sleep", "unload", "swap", "comfy-unload", "training-end", "budget",
     ], help="command to run")
     p.add_argument("engine", nargs="?", help="engine name for wake/sleep/swap")
     return p
