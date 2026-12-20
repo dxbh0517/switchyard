@@ -10,6 +10,7 @@ import json
 import time
 from urllib.parse import parse_qs, urlparse
 
+from .attribution import Peer
 from .events import log
 from .httputil import Handler
 
@@ -92,11 +93,15 @@ def make_handler(arb, engine: str):
     from .arbiter import (EngineUnavailable, LeaseLost, TrainingConflict, TRAINING_TTL_DEFAULT)
 
     class EngineHandler(Handler):
+        peer = None  # one handler instance serves one connection
+
         def _gpu_api(self, body: bytes) -> bool:
             u = urlparse(self.path)
             p = u.path
             if p == "/gpu/status":
-                self.send_json(200, arb.status())
+                # Open to anyone who can reach an engine port, so it does not name the
+                # programs using the engines; the dashboard API does.
+                self.send_json(200, arb.status(clients=False))
             elif p == "/gpu/acquire" and self.command == "POST":
                 try:
                     arb.comfy_acquire()
@@ -161,7 +166,13 @@ def make_handler(arb, engine: str):
                 self.send_json(503, {"error": str(err), "engine": engine, "health": err.health},
                                extra={"Retry-After": str(err.retry_after)})
                 return
-            if infer:
+            if not infer:
+                self._forward(body, infer)
+                return
+            if self.peer is None:
+                self.peer = Peer(*self.client_address[:2], self.server.server_address[1])
+            call = arb.clients.enter(engine, self.peer, self.headers)
+            try:
                 try:
                     arb.engine_enter(engine)
                 except EngineUnavailable as e:
@@ -175,6 +186,12 @@ def make_handler(arb, engine: str):
                                    extra={"Retry-After": str(arb.retry_after())})
                     return
                 arb.stats[engine].inc("requests")
+                arb.clients.serve(call)
+                self._forward(body, infer)
+            finally:
+                arb.clients.exit(call)
+
+        def _forward(self, body: bytes | None, infer: bool) -> None:
             try:
                 try:
                     conn, resp = arb.backend(engine, self.command, self.path, body=body,

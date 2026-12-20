@@ -65,6 +65,31 @@ Ports match the default `ENGINES` value (`qwen=127.0.0.1:8002@8000:…,vision=12
 - **Safer switches:** if a victim engine cannot sleep during a switch, Switchyard aborts the wake instead of loading another model into contested VRAM. The ComfyUI hook treats an HTTP refusal from `/gpu/acquire` as hard (prompt does not run); connection refused stays fail-open so ComfyUI still works when Switchyard is down.
 - **Auto-restart:** set `ENGINE_RESTART_CMD` / `COMFY_RESTART_CMD` (environment only) to `shim` (POST `/restart` on the engine backend), `docker:<container>` (POSTs to `DOCKER_SOCKET`), or a shell command with `{name}`. Soft recovery (retry sleep / unload) runs first; stuck engines and backends that fail `RESTART_AFTER_FAILURES` consecutive probes are then restarted with backoff. Empty commands leave auto-restart off (the default — plain vLLM has no `/restart` route).
 
+## Who is using an engine
+
+The dashboard shows, under each engine, which programs are using it right now (requests being served or waiting for a wake, and for how long) and which used it in the last 10 minutes. It refreshes every 2 seconds. From a terminal:
+
+```sh
+switchyard ctl clients               # add --json for scripts
+watch -n1 switchyard ctl clients     # live view
+```
+
+```
+ENGINE  STATE  PROGRAM     USING          DONE  PID    FROM   AGENT
+------  -----  ----------  -------------  ----  -----  -----  -------------
+qwen    awake  open-webui  1 active (4s)  12    48112  local  OpenAI/Python
+qwen    awake  hermes      35s ago        3     46577  local  python-httpx
+```
+
+A program is named from the first of these that is available:
+
+1. An `X-Switchyard-Client: my-app` request header (`X-Title` works too). Any client can set it, and can claim any name, so treat it as a label, not as authentication.
+2. The process or container at the other end of the connection, on Linux, when the client runs on the same machine. Without Docker this covers processes of the same user (all of them as root). In Docker, add `pid: host` and `cap_add: [SYS_PTRACE]` to the Switchyard service; that lets the container see every process on the host, so it is off in the example. Container names also need the Docker socket mounted at `DOCKER_SOCKET` (root-equivalent); without it the process name inside the container is shown.
+3. The `User-Agent`, for example `OpenAI/Python`.
+4. The client's IP address.
+
+Behind a proxy or router, the process is the proxy; the header or the agent shows the original program if the proxy forwards them. Command lines are never stored or shown, only the derived name and pid. Names appear in the dashboard API, not in `/gpu/status`, which has no authentication. ComfyUI jobs are shown in their own lane.
+
 ## Quick start
 
 ### Docker
@@ -150,7 +175,7 @@ Settings come from three places. A value saved in the dashboard (written to `/da
 | `HEALTH_TIMEOUT_SEC` | `5` | live | HTTP timeout for each health probe, and for the post-wake health check. |
 | `ENGINE_RESTART_CMD` | _(empty)_ | env-only | Restart a stuck or repeatedly unhealthy vLLM engine. Empty disables (default). `shim` POSTs `/restart` on the engine backend; `docker:vllm-{name}` uses the Docker socket; or a shell command with `{name}`. Not editable from the dashboard. |
 | `COMFY_RESTART_CMD` | _(empty)_ | env-only | Restart ComfyUI when it stays unreachable (`docker:comfyui` or a shell command). Empty disables. Env-only. |
-| `DOCKER_SOCKET` | `/var/run/docker.sock` | env-only | Unix socket for `docker:` restart commands. |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | env-only | Unix socket for `docker:` restart commands, and for naming client containers when it is mounted. |
 | `SLEEP_ATTEMPTS` | `3` | live | Retries when putting an engine to sleep during a switch before aborting. |
 | `SLEEP_BACKOFF_SEC` | `1` | live | Initial delay between sleep attempts; doubles after each failure. |
 | `RESTART_AFTER_FAILURES` | `3` | live | Consecutive failed health probes before running the restart command. Stuck engines (failed wake that cannot sleep) restart immediately when a command is set. |
@@ -270,6 +295,7 @@ Switchyard speaks HTTP only. For TLS, put Caddy, nginx, or another reverse proxy
 # on the GPU box (dashboard defaults to 127.0.0.1:8100)
 switchyard ctl status
 switchyard ctl engines
+switchyard ctl clients            # which programs are using each engine
 switchyard ctl wake qwen          # aliases: load, swap (give this engine the GPU)
 switchyard ctl sleep vision       # alias: unload
 switchyard ctl comfy-unload

@@ -50,6 +50,7 @@ import time
 import uuid
 
 from . import analytics
+from .attribution import ClientTracker, ProcLookup
 from .backends import ComfyBackend, VllmBackend
 from . import reserve
 from .budget import lru_victims, resolve_cost, usable_mb
@@ -147,6 +148,7 @@ class Arbiter:
                           "name": None, "source": "unknown", "index": settings.get("gpu_index")}
         self.comfy_queue: dict = {"running": None, "pending": None}
         self.stats = {e: Counters() for e in names}
+        self.clients = ClientTracker(ProcLookup(lambda: settings.get("docker_socket")))
         self.servers: list = []
         self.ram: dict = {"total_mb": None, "available_mb": None}  # host RAM, refreshed by ram_guard
         self.psi: dict | None = None                        # memory pressure (PSI), Linux only
@@ -1254,7 +1256,7 @@ class Arbiter:
             log(C, f"{name} failed: {e}", "error")
             analytics.emit("error", details={"op": name, "error": str(e)})
 
-    def status(self) -> dict:
+    def status(self, clients: bool = True) -> dict:
         st, now = self.state, time.time()
         engines = {}
         resident = []
@@ -1286,6 +1288,8 @@ class Arbiter:
                 "health": _health_view(self.health[e]),
                 **self.stats[e].snapshot(),
             }
+            if clients:
+                engines[e]["clients"] = self.clients.view(e)
         room = self.usable()
         return {"owner": st["owner"], "comfy_active": st["comfy_active"],
                 "comfy_waiting": st["comfy_waiting"], "comfy_parked": st["comfy_parked"],
