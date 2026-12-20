@@ -34,7 +34,9 @@ across the network.
             When ENGINE_RESTART_CMD / COMFY_RESTART_CMD are set, a stuck or repeatedly
             unreachable backend is restarted via that shell command (with backoff).
             A sleep that fails during a switch aborts the switch instead of waking
-            another occupant into an OOM.
+            another occupant into an OOM. A cold start that dies because the card
+            is not free yet is retried after VRAM settles; it is not a corrupted
+            wake, and restarting the container does not fix a KV-cache shortfall.
 
 GET /gpu/status on any engine port returns the state as JSON. Responses are streamed.
 
@@ -99,6 +101,26 @@ class SwitchAborted(RuntimeError):
         self.culprit = culprit
 
 
+def classify_startup_failure(err: BaseException) -> str | None:
+    """Why a cold start died, or None when a live engine failed mid-wake.
+
+    ``vram``: the process exited because the card was not free enough for vLLM's
+    startup check. Nothing is mapped; retry after VRAM settles.
+    ``kv``: max seq len does not fit the KV budget. Another start hits the same
+    error, so do not restart-loop.
+    """
+    msg = str(err)
+    if ("KV cache is needed" in msg or "larger than the available KV cache" in msg
+            or "estimated maximum model length" in msg):
+        return "kv"
+    if ("less than desired GPU memory utilization" in msg
+            or "Free memory on device" in msg
+            or "needed to start" in msg
+            or "container exited during startup" in msg):
+        return "vram"
+    return None
+
+
 def _blank_health() -> dict:
     return {"status": "unknown", "last_error": None, "consecutive_failures": 0,
             "checked_at": None, "seen_up": False}
@@ -141,6 +163,7 @@ class Arbiter:
         self.waking: set[str] = set()                       # skip failed probes during a wake
         self.stuck: dict[str, str] = {}                     # engine -> why it holds VRAM it can't free
         self.corrupted: set[str] = set()                    # failed wake left process unrecoverable
+        self.unrecoverable: dict[str, str] = {}             # engine -> config error a restart cannot fix
         self._loading_from_restart: set[str] = set()        # claims set by auto-restart (not renewals)
         self.measured_mb: dict = {}                         # engine -> MiB observed after a wake
         self.probe = GpuProbe(settings)
@@ -299,8 +322,11 @@ class Arbiter:
         A corrupted wake (OOM mid /wake_up) must NOT be cleared by a 200 from /sleep:
         vLLM can report already-sleeping while weights stay mapped. Only a process
         restart (cold start) clears that; see `_clear_stuck_after_restart`.
+
+        A KV-budget miss is the same shape from the outside (the shim is "asleep"
+        because the container is stopped) and must not be cleared by that 200 either.
         """
-        if self._is_corrupted(engine):
+        if self._is_corrupted(engine) or engine in self.unrecoverable:
             return False
         try:
             self.ctl[engine].sleep(self.state["sleep_level"][engine])
@@ -319,6 +345,7 @@ class Arbiter:
         """
         self.stuck.pop(engine, None)
         self.corrupted.discard(engine)
+        self.unrecoverable.pop(engine, None)
 
     def probe_comfy_health(self) -> tuple[str, str | None]:
         """GET ComfyUI /system_stats. Callers must not hold `self.cond`."""
@@ -416,6 +443,24 @@ class Arbiter:
                    f"not marking corrupted", "warn")
             self.sleeping[engine] = None
             self._request_restart(engine, "unreachable during wake", stuck=True)
+            return
+        kind = classify_startup_failure(err)
+        if kind == "vram":
+            # The container already exited (engine-shim stops it). Weights are not
+            # mapped. Marking this corrupted makes the next probe look "healthy"
+            # (a stopped shim reports asleep) and restart-loops into the same OOM.
+            log(C, f"wake {engine} died during startup ({err}); "
+                   "will retry once VRAM is free", "warn")
+            self.sleeping[engine] = None
+            return
+        if kind == "kv":
+            msg = (f"{engine} cannot start: KV cache is smaller than max seq len; "
+                   "lower --max-model-len or raise --gpu-memory-utilization "
+                   "(restarting the container will not fix this)")
+            self.unrecoverable[engine] = msg
+            self.stuck[engine] = msg
+            self.sleeping[engine] = None
+            log(C, msg, "error")
             return
         log(C, f"wake {engine} failed part-way ({err}); putting it back to sleep", "warn")
         t, vram_b, ram_b = time.time(), self.vram_used_mb(), analytics.ram_used_mb()
@@ -554,6 +599,8 @@ class Arbiter:
     def _request_restart(self, name: str, reason: str, *, stuck: bool = False,
                          consecutive_failures: int = 0) -> None:
         """Soft-recover first; then ask RestartController. Runs off-thread."""
+        if name in self.unrecoverable:
+            return
         backend = None
         if name in self.engines:
             backend = self.engines[name].get("backend")
@@ -910,6 +957,15 @@ class Arbiter:
                     # Owner alone is not enough: an external stop/restart can leave
                     # owner set while sleeping is True/None (shim reports asleep when off).
                     if st["owner"] == engine and self.sleeping[engine] is False:
+                        self._admit(engine)
+                        return
+                    # Orphan awake: engine is already resident (e.g. started outside a
+                    # clean switch, or owner was cleared after a failed re-wake) and no
+                    # other engine is awake. Reclaim instead of waiting for free_mb that
+                    # this engine itself is holding.
+                    if (self.sleeping[engine] is False
+                            and not any(self.sleeping[e] is False
+                                        for e in self.engines if e != engine)):
                         self._admit(engine)
                         return
                 break

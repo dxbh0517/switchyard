@@ -85,7 +85,7 @@ def fake_engine():
                 st["wake_times"].append(time.time())
                 if st.get("wake_fails", 0) > 0:
                     st["wake_fails"] -= 1
-                    self._send({"error": "wake failed"}, status=500)
+                    self._send({"error": st.get("wake_error") or "wake failed"}, status=500)
                     return
             if self.path.startswith("/wake_up?tags=weights"):
                 st["weights_mapped"] = True
@@ -228,8 +228,8 @@ class HealthTests(unittest.TestCase):
         code, body, hdrs = self.chat(self.la, timeout=5)
         self.assertLess(time.time() - t0, 1.0, "unhealthy engine must 503 without waiting")
         self.assertEqual(code, 503)
-        self.assertIn("unhealthy", body["error"])
-        self.assertEqual(body["health"], "unhealthy")
+        self.assertIn("unhealthy", body["error"]["message"])
+        self.assertEqual((body["error"]["code"], body["error"]["param"]), ("engine_unavailable", "a"))
         self.assertIn("retry-after", hdrs)
         self.assertFalse(any(p.startswith("/wake_up") for p in self.a_state["calls"]),
                          "must not try to wake an unhealthy engine")
@@ -260,7 +260,7 @@ class HealthTests(unittest.TestCase):
         self.a_state["wake_fails"] = 10
         code, body, hdrs = self.chat(self.la, timeout=10)
         self.assertEqual(code, 503)
-        self.assertIn("could not wake", body["error"])
+        self.assertIn("could not wake", body["error"]["message"])
         self.assertIn("retry-after", hdrs)
         self.assertEqual(self.arb.health["a"]["status"], "unhealthy")
         self.assertIsNone(self.arb.state["owner"])
@@ -282,7 +282,7 @@ class HealthTests(unittest.TestCase):
         self.a_state["reload_fails"] = 10
         code, body, _ = self.chat(self.la, timeout=10)
         self.assertEqual(code, 503)
-        self.assertIn("could not wake", body["error"])
+        self.assertIn("could not wake", body["error"]["message"])
         self.assertFalse(self.a_state["weights_mapped"], "half-woken engine kept its weights")
         # First failure marks the engine corrupted; further in-place wake retries are skipped.
         calls = [c for c in self.a_state["calls"] if c.startswith(("/collective_rpc", "/sleep"))]
@@ -299,7 +299,7 @@ class HealthTests(unittest.TestCase):
         self.a_state["sleep_fails"] = 0  # /sleep returns 200 but engine is still corrupted
         code, body, _ = self.chat(self.la, timeout=10)
         self.assertEqual(code, 503)
-        self.assertIn("could not wake", body["error"])
+        self.assertIn("could not wake", body["error"]["message"])
         self.assertEqual(self.a_state["calls"].count("/collective_rpc"), 1,
                          "must not try to reload a stuck engine again")
         self.assertEqual(self.arb.status()["engines"]["a"]["state"], "stuck")
@@ -318,6 +318,51 @@ class HealthTests(unittest.TestCase):
         self.assertNotIn("a", self.arb.stuck)
         self.assertNotIn("a", self.arb.corrupted)
 
+    def test_startup_vram_failure_retries_without_corruption(self):
+        """A container that exits for lack of VRAM is not a corrupted wake.
+
+        Switchyard must try again. Marking it corrupted used to look "healthy"
+        (a stopped shim reports asleep) and restart-loop the same crash.
+        """
+        self.start({"wake_attempts": 3, "wake_backoff_sec": 0})
+        self.arb.s.override({"engine_restart_cmd": "shim"})
+        self.wait_health("a", "healthy")
+        self.a_state["wake_fails"] = 2
+        self.a_state["wake_error"] = (
+            "container exited during startup: ValueError: Free memory on device "
+            "cuda:0 (15.81/23.48 GiB) on startup is less than desired GPU memory "
+            "utilization (0.88, 20.66 GiB)."
+        )
+        code, body, _ = self.chat(self.la, timeout=10)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(len(self.a_state["wake_times"]), 3)
+        self.assertNotIn("a", self.arb.corrupted)
+        self.assertNotIn("a", self.arb.stuck)
+        self.assertNotIn("a", self.arb.unrecoverable)
+        self.assertEqual(self.arb.restarts._history.get("a"), None)
+
+    def test_kv_startup_failure_is_not_restarted(self):
+        """A KV-budget miss cannot be healed by stopping the container again."""
+        self.start({"wake_attempts": 3, "wake_backoff_sec": 0})
+        self.arb.s.override({"engine_restart_cmd": "shim"})
+        self.wait_health("a", "healthy")
+        self.a_state["wake_fails"] = 5
+        self.a_state["wake_error"] = (
+            "container exited during startup: ValueError: To serve at least one "
+            "request with the model's max seq len (1048576), (6.87 GiB KV cache "
+            "is needed, which is larger than the available KV cache memory (6.62 GiB). "
+            "The estimated maximum model length is 1009536."
+        )
+        code, body, _ = self.chat(self.la, timeout=10)
+        self.assertEqual(code, 503, body)
+        self.assertEqual(len(self.a_state["wake_times"]), 1)
+        self.assertNotIn("a", self.arb.corrupted)
+        self.assertIn("a", self.arb.unrecoverable)
+        self.assertIn("KV cache", self.arb.stuck["a"])
+        self.assertEqual(self.arb.restarts._history.get("a"), None)
+        self.arb._request_restart("a", "stuck", stuck=True)
+        self.assertEqual(self.arb.restarts._history.get("a"), None)
+
     def test_connection_refused_on_wake_does_not_mark_corrupted(self):
         self.start({"wake_attempts": 1, "wake_backoff_sec": 0})
         self.wait_health("a", "healthy")
@@ -335,7 +380,7 @@ class HealthTests(unittest.TestCase):
         self.a_state["unhealthy_when_awake"] = True
         code, body, _ = self.chat(self.la, timeout=10)
         self.assertEqual(code, 503)
-        self.assertIn("could not wake", body["error"])
+        self.assertIn("could not wake", body["error"]["message"])
         self.assertEqual(self.arb.health["a"]["status"], "unhealthy")
         self.assertIsNone(self.arb.state["owner"])
 

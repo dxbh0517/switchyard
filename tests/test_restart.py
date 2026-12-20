@@ -202,7 +202,7 @@ class SleepAbortTests(unittest.TestCase):
         self.a_state["sleep_fails"] = 5
         code_b, body_b, _ = self.chat(self.lb, timeout=10)
         self.assertEqual(code_b, 503)
-        self.assertIn("could not sleep", body_b["error"])
+        self.assertIn("could not sleep", body_b["error"]["message"])
         wake_calls = [c for c in self.b_state["calls"] if c.startswith("/wake_up")]
         self.assertEqual(wake_calls, [], f"b was woken despite sleep failure: {wake_calls}")
         self.assertTrue(self.b_state["sleeping"], "b must stay asleep after aborted switch")
@@ -254,6 +254,17 @@ class SleepAbortTests(unittest.TestCase):
         self.assertEqual(code2, 200)
         wake_calls = [c for c in self.a_state["calls"] if c.startswith("/wake_up")]
         self.assertTrue(wake_calls, "must wake even when still the recorded owner")
+
+    def test_awake_engine_without_an_owner_is_reclaimed(self):
+        """It already holds its VRAM; waking it again would wait for what it occupies."""
+        self.start()
+        self.assertEqual(self.chat(self.la)[0], 200)
+        with self.arb.cond:
+            self.arb.state["owner"] = None
+        self.a_state["calls"].clear()
+        self.assertEqual(self.chat(self.la, timeout=10)[0], 200)
+        self.assertEqual(self.arb.state["owner"], "a")
+        self.assertFalse([c for c in self.a_state["calls"] if c.startswith("/wake_up")])
 
 
 class HealthRestartTests(unittest.TestCase):
