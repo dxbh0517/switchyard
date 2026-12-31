@@ -109,6 +109,11 @@ class GpuProbe:
         self._lock = threading.Lock()
         self._cached: tuple[float, tuple, GpuReading] | None = None
 
+    def invalidate(self) -> None:
+        """Drop the cached reading so the next `read()` hits the GPU again."""
+        with self._lock:
+            self._cached = None
+
     def read(self) -> GpuReading:
         index = int(self.s.get("gpu_index"))
         source = str(self.s.get("gpu_probe"))

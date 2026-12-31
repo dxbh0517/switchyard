@@ -24,7 +24,7 @@ C = "arbiter"
 def _ok(status_raw, what: str) -> None:
     status, raw = status_raw
     if status != 200:
-        raise RuntimeError(f"{what} -> HTTP {status}: {raw[:300]!r}")
+        raise RuntimeError(f"{what} -> HTTP {status}: {raw[:2000]!r}")
 
 
 class VllmBackend:

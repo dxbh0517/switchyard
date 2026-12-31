@@ -319,6 +319,27 @@ class ArbiterTests(unittest.TestCase):
         return post(f"http://127.0.0.1:{port}/v1/chat/completions",
                     {"messages": [{"role": "user", "content": content}]})
 
+    def test_unknown_victim_occupancy_is_slept_before_wake(self):
+        """A timed-out /is_sleeping on the resident must not leave it holding VRAM."""
+        self.chat(self.la)
+        self.assertFalse(self.a_state["sleeping"])
+        real = self.arb.is_sleeping
+        seen = {"n": 0}
+
+        def probe(engine):
+            val = real(engine)
+            if engine == "a" and not self.a_state["sleeping"]:
+                seen["n"] += 1
+                if seen["n"] <= 2:
+                    self.arb.sleeping[engine] = None
+                    return None
+            return val
+
+        self.arb.is_sleeping = probe
+        self.chat(self.lb)
+        self.assertTrue(self.a_state["sleeping"], "unknown occupancy must still sleep a")
+        self.assertFalse(self.b_state["sleeping"])
+
     def test_wakes_one_engine_at_a_time(self):
         self.assertTrue(self.chat(self.la)["awake_when_served"])
         self.assertFalse(self.a_state["sleeping"])
@@ -373,6 +394,15 @@ class ArbiterTests(unittest.TestCase):
         self.arb.on_backend_ready("a")
         self.assertTrue(self.a_state["sleeping"])
         self.assertIsNone(self.arb.state["owner"])
+
+    def test_backend_ready_keeps_already_awake_engine(self):
+        self.chat(self.la)
+        self.assertFalse(self.a_state["sleeping"])
+        with self.arb.cond:
+            self.arb.state["owner"] = None
+        self.arb.on_backend_ready("a")
+        self.assertFalse(self.a_state["sleeping"])
+        self.assertEqual(self.arb.state["owner"], "a")
 
     def test_restart_ends_loading_claim_when_healthy(self):
         # A fast engine restart (back before the watcher counts 4 misses) used to hold
@@ -772,12 +802,12 @@ class ArbiterSharedTests(unittest.TestCase):
         self.assertEqual(self.arb.state["owner"], "b")
         self.arb.comfy_running = orig_running
 
-    def test_fast_path_does_not_probe_is_sleeping(self):
+    def test_fast_path_reprobes_resident_occupancy(self):
         self.chat(self.la)
         n = self.a_state["is_sleeping_gets"]
         self.chat(self.la)
-        self.assertEqual(self.a_state["is_sleeping_gets"], n,
-                         "already-resident enter must use cached sleep state, not HTTP")
+        self.assertGreater(self.a_state["is_sleeping_gets"], n,
+                           "resident enter must re-read /is_sleeping so a parked shim is not served")
 
     def test_occupancy_http_drops_the_lock(self):
         held = []

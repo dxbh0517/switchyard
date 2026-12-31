@@ -13,6 +13,10 @@ services:
     container_name: switchyard
     restart: unless-stopped        # the dashboard's "Restart" button relies on this
     network_mode: host             # reaches engines, ComfyUI and OVMS on localhost
+    # GPU utility access so the VRAM probe uses nvidia-smi instead of ComfyUI.
+    # Without this, auto falls back to ComfyUI's optimistic vram_free and a wake
+    # can pass Switchyard then fail inside vLLM, leaving the engine asleep.
+    runtime: nvidia
     # Optional: name the programs using each engine (README, "Who is using an engine").
     # Both give the container a view of every process on the host, so they are opt-in.
     # pid: host
@@ -21,10 +25,13 @@ services:
       - ./models/granite-speech-5.0-470m-turboctc:/models/granite-speech-5.0-470m-turboctc:ro
       - switchyard-data:/data      # settings saved from the dashboard
     environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=utility
       # name=backend_host:backend_port@listen_port:free_MiB
       - ENGINES=qwen=127.0.0.1:8002@8000:21400,vision=127.0.0.1:8003@8005:17500
       - TEXT_ONLY_ENGINES=qwen
       - COMFY_URL=http://127.0.0.1:8188
+      - GPU_PROBE=nvidia-smi
       - OVMS_UPSTREAM=http://127.0.0.1:8010
       # When an engine is stuck or stays down, restart its container (optional).
       # Empty (default) disables auto-restart. Prefer docker:<name> (Docker socket,

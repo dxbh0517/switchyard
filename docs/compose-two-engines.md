@@ -28,7 +28,12 @@ Rules of thumb:
   nothing puts the other one to sleep.
 - Listen and backend ports must not collide, because both are bound on the same host.
 - `free_MiB` is how much free VRAM Switchyard waits for before waking that engine.
-  Set it a little above what the engine needs once awake.
+  Set it a little above what the engine needs once awake. Prefer NVML or
+  `nvidia-smi` for that reading: ComfyUI's `vram_free` can be high enough to pass
+  the gate while the driver still reports too little for vLLM's startup check.
+  Give the Switchyard container `runtime: nvidia` and `GPU_PROBE=nvidia-smi` so
+  that reading comes from the driver. With `GPU_PROBE=auto`, Switchyard still
+  refuses to wake on a ComfyUI-only reading.
 
 ## What each engine needs
 

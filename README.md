@@ -60,8 +60,8 @@ Ports match the default `ENGINES` value (`qwen=127.0.0.1:8002@8000:…,vision=12
 - **Engine startup:** an engine container calls `POST /gpu/loading?engine=NAME` before it starts `vllm serve`. Loads are serialized. Engines marked **boot** in the dashboard (or `:boot` in `ENGINES`) are woken once they are up; the rest stay parked until a request or a manual Wake.
 - **Availability:** an engine with **On** unchecked (or `:off` in `ENGINES`) is not bound and is not woken. Apply that change with a restart.
 - **Text-only engines:** image parts in requests to a text-only engine are replaced with a short note, so the request doesn't fail with HTTP 400.
-- **VRAM:** free/used/total are read from the GPU when possible (NVML, then `nvidia-smi`), with ComfyUI `/system_stats` as a fallback. `/gpu/status` and the dashboard show the reading and which source produced it. If nothing can be read, wake and unload log a warning and continue.
-- **Health:** a background thread probes each engine's `/health` and ComfyUI `/system_stats` every `HEALTH_INTERVAL_SEC` (HTTP calls do not hold the arbiter lock). State is `healthy`, `unhealthy`, or `unreachable`. An engine that is unhealthy, unreachable after it has been up, or stuck after a failed wake is not sent traffic: clients get HTTP 503 with a `Retry-After` header. A failed `/wake_up` that leaves vLLM partially loaded marks the engine corrupted (only a process restart clears it). Connection refused during wake does not. Other wake failures may retry with backoff (`WAKE_ATTEMPTS`, `WAKE_BACKOFF_SEC`). If free VRAM stays below the engine's `free_mb` after unload, the switch aborts with 503 instead of waking into OOM; `VRAM_RESERVE_MB` is a soft target for unload, not that hard gate. Traffic resumes automatically once a later health check succeeds (or after a configured auto-restart).
+- **VRAM:** free/used/total are read from the GPU when possible (NVML, then `nvidia-smi`). ComfyUI `/system_stats` remains a display fallback, but `auto` / `nvml` / `nvidia-smi` will not wake an engine on a ComfyUI reading. `/gpu/status` and the dashboard show the reading and which source produced it. If the driver cannot be read, the wake waits, then aborts instead of waking blind. Give the Switchyard container GPU utility access (`runtime: nvidia` and `NVIDIA_DRIVER_CAPABILITIES=utility`) so the probe matches `nvidia-smi`. Set `free_mb` a little above `gpu-memory-utilization × card size` (plus a few hundred MiB of slack). ComfyUI's reading can disagree with the driver by hundreds of MiB; a wake gated on that number can proceed and then fail inside vLLM, leaving the engine asleep. Set `GPU_PROBE=comfy` only when no driver probe is available.
+- **Health:** a background thread probes each engine's `/health` and ComfyUI `/system_stats` every `HEALTH_INTERVAL_SEC` (HTTP calls do not hold the arbiter lock). State is `healthy`, `unhealthy`, or `unreachable`. An engine that is unhealthy, unreachable after it has been up, or stuck after a failed wake is not sent traffic: clients get HTTP 503 with a `Retry-After` header. A failed `/wake_up` that leaves vLLM partially loaded marks the engine corrupted (only a process restart clears it). Connection refused during wake does not. Other wake failures may retry with backoff (`WAKE_ATTEMPTS`, `WAKE_BACKOFF_SEC`). If free VRAM stays below the engine's `free_mb` after unload, the switch aborts with 503 instead of waking into OOM; `VRAM_RESERVE_MB` is a soft target for unload, not that hard gate. After a VRAM refusal the next attempt waits for free memory again instead of calling `/wake_up` immediately. A backend that returns 200 from `/wake_up` but still reports asleep is treated as a failed wake. Traffic resumes automatically once a later health check succeeds (or after a configured auto-restart).
 - **Safer switches:** if a victim engine cannot sleep during a switch, Switchyard aborts the wake instead of loading another model into contested VRAM. The ComfyUI hook treats an HTTP refusal from `/gpu/acquire` as hard (prompt does not run); connection refused stays fail-open so ComfyUI still works when Switchyard is down.
 - **Auto-restart:** set `ENGINE_RESTART_CMD` / `COMFY_RESTART_CMD` (environment only) to `shim` (POST `/restart` on the engine backend), `docker:<container>` (POSTs to `DOCKER_SOCKET`), or a shell command with `{name}`. Soft recovery (retry sleep / unload) runs first; stuck engines and backends that fail `RESTART_AFTER_FAILURES` consecutive probes are then restarted with backoff. Empty commands leave auto-restart off (the default — plain vLLM has no `/restart` route).
 
@@ -105,13 +105,17 @@ services:
     container_name: switchyard
     restart: unless-stopped        # the dashboard's "Restart" button relies on this
     network_mode: host             # reaches engines, ComfyUI and OVMS on localhost
+    runtime: nvidia                # nvidia-smi inside the container
     volumes:
       - ./models/granite-speech-5.0-470m-turboctc:/models/granite-speech-5.0-470m-turboctc:ro
       - switchyard-data:/data      # settings saved from the dashboard
     environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=utility
       - ENGINES=qwen=127.0.0.1:8002@8000:21400,vision=127.0.0.1:8003@8005:17500
       - TEXT_ONLY_ENGINES=qwen
       - COMFY_URL=http://127.0.0.1:8188
+      - GPU_PROBE=nvidia-smi
       - OVMS_UPSTREAM=http://127.0.0.1:8010
 volumes:
   switchyard-data:
@@ -164,7 +168,7 @@ Settings come from three places. A value saved in the dashboard (written to `/da
 | `ENGINES` | `qwen=127.0.0.1:8002@8000:21400,vision=127.0.0.1:8003@8005:17500` | restart | The vLLM engines sharing the GPU. Optional fifth field is `vram_mb`; optional `:boot` / `:off` flags. `free_mb` and `vram_mb` apply live; on/off and boot need a restart. |
 | `TEXT_ONLY_ENGINES` | `qwen` | live | Comma-separated. Image parts sent to these engines are replaced with a note. |
 | `COMFY_URL` | `http://127.0.0.1:8188` | live | ComfyUI address. Used to check the queue, unload models, and as a fallback VRAM probe. |
-| `GPU_PROBE` | `auto` | live | How to read VRAM: `auto` (NVML → nvidia-smi → ComfyUI), or force `nvml` / `nvidia-smi` / `comfy`, or `off`. |
+| `GPU_PROBE` | `auto` | live | How to read VRAM: `auto` (NVML → nvidia-smi → ComfyUI for display). Wakes on `auto` / `nvml` / `nvidia-smi` require a driver reading. Force `comfy` only when the driver is unavailable. `off` skips the VRAM gate. |
 | `GPU_INDEX` | `0` | live | Which NVIDIA GPU to read. Single-card hosts leave this at 0. |
 | `LISTEN_HOST` | `0.0.0.0` | restart | Address the arbiter, OVMS shim, and STT servers bind to. |
 | `IDLE_SLEEP_SEC` | `120` | live | An awake engine with no traffic for this long goes back to sleep. |
