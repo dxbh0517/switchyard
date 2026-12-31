@@ -137,7 +137,7 @@ FIELDS: list[Field] = [
           section="recovery"),
     Field("gpu_probe", "arbiter", "VRAM probe", "choice", "auto", "GPU_PROBE",
           choices=("auto", "nvml", "nvidia-smi", "comfy", "off"),
-          help="auto tries NVML, then nvidia-smi, then ComfyUI. off disables probing.",
+          help="auto tries NVML, then nvidia-smi, then ComfyUI for display. Wakes on auto require a driver reading. off disables probing.",
           section="vram"),
     Field("gpu_index", "arbiter", "GPU index", "int", 0, "GPU_INDEX", min=0,
           help="Which NVIDIA GPU to read. Single-card hosts leave this at 0.",

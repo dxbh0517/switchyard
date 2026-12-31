@@ -184,6 +184,19 @@ class FallbackTests(unittest.TestCase):
             probe.read()
             self.assertEqual(smi.call_count, 2)
 
+    def test_invalidate_drops_cache(self):
+        s, tmp = _settings(gpu_probe="nvidia-smi")
+        self.addCleanup(tmp.cleanup)
+        probe = GpuProbe(s, ttl_sec=60)
+        reading = GpuReading("nvidia-smi", 0, 8, 1, 7, "x")
+        with patch("switchyard.gpu._read_smi", return_value=reading) as smi, \
+             patch("switchyard.gpu._read_nvml", return_value=None), \
+             patch("switchyard.gpu._read_comfy", return_value=None):
+            probe.read()
+            probe.invalidate()
+            probe.read()
+            self.assertEqual(smi.call_count, 2)
+
 
 class ComfyParseTests(unittest.TestCase):
     def test_comfy_system_stats(self):
